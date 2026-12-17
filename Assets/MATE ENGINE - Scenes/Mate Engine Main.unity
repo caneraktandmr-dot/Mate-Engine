@@ -254348,24 +254348,24 @@ MonoBehaviour:
   save: ZomeAI
   saveCache: 1
   debugPrompt: 0
-  numPredict: -1
+  numPredict: 160
   slot: -1
   grammar: 
   grammarJSON: 
   cachePrompt: 1
   seed: 0
-  temperature: 0.25
+  temperature: 0.7
   topK: 40
-  topP: 0.9
+  topP: 0.95
   minP: 0.05
-  repeatPenalty: 1.4
-  presencePenalty: 0.6
-  frequencyPenalty: 0.5
+  repeatPenalty: 1.15
+  presencePenalty: 0.2
+  frequencyPenalty: 0.2
   typicalP: 0.95
-  repeatLastN: 256
+  repeatLastN: 128
   penalizeNl: 1
   penaltyPrompt: 
-  mirostat: 2
+  mirostat: 0
   mirostatTau: 5
   mirostatEta: 0.1
   nProbs: 0
@@ -261493,14 +261493,14 @@ MonoBehaviour:
   remote: 0
   port: 13333
   numThreads: -1
-  numGPULayers: 60
+  numGPULayers: 0
   debug: 0
   parallelPrompts: -1
   dontDestroyOnLoad: 1
-  contextSize: 16384
+  contextSize: 8192
   batchSize: 512
-  model: llama-3.2-3b-instruct-q4_k_m.gguf
-  chatTemplate: llama3 chat
+  model: gemma-3-4b-it-Q4_K_M.gguf
+  chatTemplate: gemma
   lora: 
   loraWeights: 
   flashAttention: 1

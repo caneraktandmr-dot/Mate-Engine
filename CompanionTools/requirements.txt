@@ -1,0 +1,8 @@
+# Yoldas companion helper (http://127.0.0.1:8787) - all free, no account or API key.
+# Install:  python -m pip install -r CompanionTools/requirements.txt
+edge-tts>=7.0
+vosk
+pillow
+psutil
+winsdk
+imageio-ffmpeg

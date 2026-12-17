@@ -15,6 +15,14 @@ Assets/StreamingAssets/Qwen3-4B-Q2_K.gguf
 Assets/StreamingAssets/Qwen3-4B-Q4_K_M.gguf
 Assets/StreamingAssets/undreamai-v1.2.5-llamacpp
 
+# Yoldas companion: local LLM weights and speech model are downloaded, not committed
+Assets/StreamingAssets/*.gguf
+Assets/StreamingAssets/*.gguf.meta
+Assets/StreamingAssets/LLMManager.json
+Assets/StreamingAssets/LLMManager.json.meta
+CompanionTools/models/
+CompanionTools/__pycache__/
+
 # Test Models
 Assets/MATE ENGINE - Test Station
 Assets/ExportedModel

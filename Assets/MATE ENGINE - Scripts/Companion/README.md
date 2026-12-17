@@ -1,54 +1,164 @@
-# Companion extras (diary, memory, voice, stroll)
+# Yoldas companion (Mate Engine extras)
 
-`MateCompanionExtras.cs` is a self-bootstrapping component: it starts itself after the
-scene loads, so no prefab or scene changes are needed. It works in any scene that has an `LLMCharacter`
-(for example `Mate Engine Main` for chat/voice and `Mate Engine Update` for locomotion).
+`MateCompanionExtras.cs` (+ `MateCompanionVoice.cs`, `MateCompanionHelper.cs`) is a self-bootstrapping
+component for Mate Engine. It starts itself after a scene loads, so no prefab or scene changes are needed.
+It adds a Turkish companion layer on top of the game's existing LLM:
+
+| | |
+|---|---|
+| Chat & voice | Turkish prompt, tuned sampling, saved+spoken replies through Emel |
+| Listening | Hold **F6**, speak, release: offline Turkish speech recognition (Vosk) sends the text to the chat |
+| Barge-in | While Emel speaks, holding **F6** or simply talking into the mic stops her |
+| Screen | **F11**: reads the screen with Windows OCR and asks the LLM what is on it |
+| Desktop | The prompt carries clock, battery (laptops), weather and what is playing |
+| Memory | Notes you add plus automatic facts learned from the diary |
+| Company | Optional unprompted speech after N idle minutes, and DesktopCompanion-style random strolling |
+| Windows | Built player (`MateEngineX.exe`) with the game's own tray icon, plus "start with Windows" toggle |
 
 ## Shortcuts
 
 | Key | Action |
 |---|---|
-| **F7** | Open or close the companion panel. F8 is Mate Engine's own value changer, so the panel uses F7. |
+| **F6** | Hold to talk (push-to-talk). Also stops Emel immediately if she is speaking. |
+| **F7** | Open or close the companion panel (F8 is Mate Engine's own value changer). |
 | **F9** | Voice test (speaks a short sample with the selected engine). |
-| **F10** | "Şimdi konuş": ask the LLM for a short unprompted Turkish message right now and voice it. |
+| **F10** | "Şimdi konuş": ask the LLM for a short unprompted Turkish message now and voice it. |
+| **F11** | "Ekranı anlat": capture the screen, OCR it, ask the companion what is on it and voice the reply. |
 
-## What it does
+## What is on the panel
 
-- **Chat setup**: if the chat roles (`playerName`, `AIName`) are empty, they are set to `user` and `assistant` and the warm-up chat is cleared, so the LLM receives a valid prompt. An inactive `LLMCharacter` is activated on demand.
-- **Diary**: every AI reply is saved with the player message that caused it, and spoken.
-- **Memory**: notes you add are appended to the LLM system prompt, so the companion keeps them.
-- **Persona**: a short personality text you type in the panel is appended to the system prompt (idea from Open-LLM-VTuber). When the field is empty a short Turkish default persona is used.
-- **Proactive speech**: optional; after the chosen number of idle minutes without a new chat message the companion starts a short Turkish message on its own. Off by default. "Şimdi konuş" / F10 starts the same routine immediately. Each unprompted request is limited to 96 tokens, uses a slightly higher temperature when the scene's value is low, and times out after 120 seconds so it cannot hang forever. The reply is added to the chat history like a normal AI reply; `WatchChat` then saves it to the diary with the note "Kendiliginden" and voices it.
-- **Stroll (gezinti)**: idea from DesktopCompanion (its characters walk to a random spot, pause, then walk again). Mate Engine's `AvatarLocomotionController` (present in `Mate Engine Update`) already moves the avatar window that way, so the panel exposes it: "Gezinti: açık/kapalı", pause seconds, and "Şimdi yürü". No DesktopCompanion code is used (that repository has no licence file). In the Unity Editor the controller moves the Editor window, so test walking in a build.
-- **Voice**: replies are spoken through the Turkish **Emel** voice (`tr-TR-EmelNeural`) using the free
-  [edge-tts](https://github.com/rany2/edge-tts) helper. This needs `python` and `pip install edge-tts`, plus internet.
-  If Emel cannot be produced, it falls back to a local [pocket-tts](https://github.com/kyutai-labs/pocket-tts) server.
-- Settings are stored locally in `%USERPROFILE%\AppData\LocalLow\Shinymoon\MateEngineX\companion_extras.json`.
+- **Karakter**: free persona text appended to the Turkish system prompt.
+- **Hafıza notları**: add/delete notes, "Sohbete yeniden uygula", toggle "Günlükten otomatik öğren",
+  button "Anımsat (günlükten öğren)" and a status line.
+- **Günlük**: manual note field and the diary entries (chat replies, proactive lines, reminders, manual notes).
+- **Hatırlatıcı**: reminder text + minutes; active reminders with their due time; due reminders are written to
+  the diary and spoken by Emel.
+- **Sohbet**: "Yanıtları seslendir", "Kendiliğinden konuş: N dk", "Şimdi konuş (F10)".
+- **Gezinti**: on/off, pause seconds, "Şimdi yürü" (drives `AvatarLocomotionController` in `Mate Engine Update`).
+- **Mikrofon / ekran**: "Konuşunca sus" (barge-in) toggle, microphone status line and helper status.
+- **Ses**: Emel / pocket-tts engine switch, voice name, "Ses testi (F9)", "Sesi durdur".
+- **Açılışta başlat**: toggle + "Uygula" (writes the current `MateEngineX.exe` into `HKCU\...\Run`).
 
-## Voice setup
+## How the pieces work
 
-### Emel (default, Turkish)
+### 1. Fluent Turkish chat
+Mate Engine's scene used an English anime-girl prompt with mirostat 2 and temperature 0.25, which made small
+models loop or mix languages. The component replaces the chat system prompt with a Turkish one (rules + example
+turns), sets plain sampling (`temperature 0.7`, `top_p 0.95`, `repeatPenalty 1.15`, no mirostat, reply cap
+`160` tokens) and cleans every reply before saving/speaking it (no role prefix, markdown stars, emoji, duplicate
+sentences or runaway length). The scene `Mate Engine Main` ships with the multilingual **Gemma 3 4B IT**
+(`gemma-3-4b-it-Q4_K_M.gguf`) and its template; the helper was tested live with this model.
 
-1. Install Python 3.10+ and run `python -m pip install edge-tts`.
-2. The component looks for `python.exe` in `edgeTtsPython`, `EDGE_TTS_PYTHON`, next to the game in `python\python.exe`,
-   and in `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` (also 313, 311, 310).
-3. The panel button switches between the Emel and pocket-tts engines.
+### 2. Microphone -> text (offline)
+Hold **F6**, speak, release. Unity records 16 kHz mono audio from the microphone and posts it to the local
+helper (`POST /asr`), which transcribes Turkish with the small offline **Vosk** model. The text is typed into
+Mate Engine's own chat box and submitted, so user/AI bubbles, diary and spoken reply all use the normal flow.
+If the chat is busy the message is not sent and the panel explains why.
 
-edge-tts uses Microsoft's online read-aloud service, so Emel needs an internet connection and sends the reply text to it.
+### 3. Barge-in ("Konuşunca sus")
+While `AudioSource.isPlaying`, the component watches the mic level. If it stays above the threshold
+(0.07 by default) for ~0.35 s, it calls `StopSpeaking` and logs "Kesintisiz ses: kullanici konusmaya basladi".
+Pressing **F6** always stops her immediately. With open speakers the assistant's own voice can reach the mic;
+headphones are recommended. The toggle disables automatic barge-in while keeping the F6 behaviour.
 
-### pocket-tts (offline fallback)
+### 4. Screen understanding
+**F11** (or the panel button) posts `{}` to `POST /screen`. The helper photographs the primary display with
+Pillow, reads it using the built-in Windows OCR engine (Turkish recognizer when installed, otherwise the user
+profile languages), and reports the active window title and text. The component puts that text and title into a
+temporary screen context in the prompt, sends "Ekranımda ne var? Kısaca ve doğal Türkçe anlat." through the chat,
+and removes the screen context after the reply. Screenshot/OCR run locally; nothing is uploaded.
 
-1. Download the Windows build of pocket-tts from its [releases](https://github.com/kyutai-labs/pocket-tts/releases) (`pocket-tts-*-x86_64-pc-windows-msvc.zip`).
-2. Put `pocket-tts.exe` next to `MateEngineX.exe` (or set `ttsExecutable` to its full path, or the `POCKET_TTS_EXE` environment variable).
-3. The component starts `pocket-tts serve` by itself on first speech. The first run downloads the model.
+### 5. Windows application, tray, autostart
+`CompanionBuild.BuildWindows` builds `Build/Windows/MateEngineX.exe` from `Mate Engine Main` and copies
+`CompanionTools/` (helper script + Vosk model) next to it. The scene already contains Mate Engine's own tray
+icon component (system tray icon, hide/show in taskbar, quit). The panel's **Açılışta başlat / Uygula** toggle
+writes or removes `YoldasCompanion` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at the
+running executable.
 
-The panel lets you change the voice name (`alba`, `marius`, `vera`, ...) and the server URL.
-The English model reads Turkish text with English phonetics, because pocket-tts has no Turkish model yet.
+Build from a terminal with:
 
-## Local LLM model
+```
+"C:\Program Files\Unity\Hub\Editor\6000.2.6f2\Editor\Unity.exe" -batchmode -quit ^
+  -projectPath "C:\path\to\Mate-Engine" -executeMethod CompanionBuild.BuildWindows ^
+  -logFile "unity_build.log"
+```
 
-Replies and proactive speech need the LLM model of the scene (`llama-3.2-3b-instruct-q4_k_m.gguf`, about 1.9 GB) in
-`Assets/StreamingAssets/` (or in the model manager of the LLMUnity component). In the Editor LLMUnity does not download it
-automatically on play; outside the Editor it is fetched on first start when download-on-start is enabled.
-The answer quality depends on the model and the sampling values of the scene (temperature, top_p, prompts). In the Editor
-tests with the 3B model the replies were repetitive; a smaller 1B test model produced short, partly repetitive Turkish output.
+The project's Build Settings list gets `Mate Engine Main` added by the build script (needed because the
+upstream project ships an empty list, which breaks lilToon's build hook). The bundled LLM runs on **CPU**
+(`numGPULayers: 0` in the scene): the Vulkan path on the Intel iGPU crashed the player during live testing, while
+the CPU path was stable.
+
+### 6. Automatic memory from the diary
+Every saved chat reply (or manual note) increases a pending counter. After 4 new entries, when the chat is idle,
+the component asks the model (without adding anything to the visible conversation) for up to four short facts
+about the user from the last 12 diary entries. It strips bullets/markdown, drops duplicates and lines like
+"YOK", adds them to the persistent memories and applies them to the prompt. The panel also has a manual
+"Anımsat" button. In the live test the model turned sample diary lines into "Kullanıcının adı Emre'dir",
+"Kedisinin adı Fındık'tır", "Sabahları sütlü kahve içmeyi sever" and "Pazartesi günü İstanbul'a iş gezisine gidecektir".
+
+### 7. Desktop awareness & reminders
+The helper answers `GET /desktop` with the local clock/date (Turkish), battery via `psutil` (laptops only),
+weather via the free no-key ip-api + Open-Meteo pair (cached 15 min, refreshed in the background), the current
+media title/artist/status through Windows' media transport controls, and the foreground window title. The
+component refreshes this every 45 s and injects it into the prompt as "Masaüstü bilgileri". Networks that block
+those weather endpoints simply show no weather. Reminders are stored in `companion_extras.json`; each second
+due ones are checked, written to the diary and spoken as "Küçük bir hatırlatmam var: ...".
+
+### 8. Shared with the React clone ("Kendi Yoldaşım")
+The helper also serves `POST /tts` (Emel MP3 for the web app) and `GET/POST /companion-data` (shared
+`companion_extras.json`: memories and diary). The React clone uses Emel when the helper is reachable and falls
+back to the browser voice, merges shared memories into its notes on load, offers "Notları Mate Engine ile
+paylaş", mirrors new web diary entries into the shared file and shows Mate Engine entries (chats, proactive
+lines, reminders) in its diary panel. The root `Calistir.bat` starts the helper, launches the built
+`MateEngineX.exe` if present, opens `http://localhost:5173` and runs the Vite development server.
+
+## Setup on this machine
+
+- Python 3.12: `C:\Users\User\AppData\Local\Programs\Python\Python312\python.exe` with `edge-tts`, `vosk`,
+  `pillow`, `psutil`, `winsdk`, `imageio-ffmpeg` (`python -m pip install -r CompanionTools/requirements.txt`).
+- Offline Turkish ASR model in `CompanionTools/models/vosk-model-small-tr-0.3` (downloaded from
+  `https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip`; large models are gitignored).
+- Emel voice: Microsoft `tr-TR-EmelNeural` through the free `edge-tts` package (needs internet and sends the
+  reply text to Microsoft's read-aloud service). `pocket-tts` remains as an offline fallback.
+- Local model: `Assets/StreamingAssets/gemma-3-4b-it-Q4_K_M.gguf` (about 2.4 GB, gitignored; from
+  `https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF`, Gemma Terms of Use).
+- Settings/diary/memories/reminders: `%USERPROFILE%\AppData\LocalLow\Shinymoon\MateEngineX\companion_extras.json`.
+  Helper log: `companion_helper.log` in the same folder; player log: `Player.log`.
+
+## Diagnostics & test switches
+
+These environment variables are optional and only for diagnostics:
+
+| Variable | Effect |
+|---|---|
+| `MATE_MIC_DEVICE` | Part of the microphone name Unity should record from (for machines with several mics). |
+| `MATE_VOICE_DEBUG=1` | Logs the measured mic level once per ~0.8 s while Emel is speaking; used to tune the barge-in threshold. |
+| `MATE_VOICE_TEST_WAV` | Path to a 16 kHz mono 16-bit WAV. While set, releasing **F6** transcribes that file instead of live mic audio, so the whole voice-chat flow can be tested on a machine without a working microphone. |
+| `MATE_COMPANION_HELPER` | Full path to an alternative `companion_helper.py`. |
+| `MATE_VOSK_MODEL` | Folder of an alternative Vosk model. |
+
+Live test notes from this machine: the built player ran on the CPU `avx2` backend and stayed responsive across
+proactive replies, screen questions, voice-test questions and reminder playback. The headset microphone present
+here only returned near-silence (RMS 0.000–0.002, also when playing loud TTS through the headset itself), so live
+push-to-talk was exercised with `MATE_VOICE_TEST_WAV` and the helper's `/asr` endpoint was also tested directly
+with several generated Turkish questions; automatic level-based barge-in could not reach its threshold in that
+silent environment, while pressing **F6** during Emel playback was verified to stop her immediately. A real
+microphone should be checked on the target machine.
+
+## Known limits & notes
+
+- Weather needs internet; Emel needs internet; offline ASR, OCR, diary, memory extraction, reminders and the
+  browser fallback voice work offline.
+- `sounddevice` is only used by local test scripts, not by the helper at runtime.
+- Assistant-style speech with open speakers can trigger barge-in on its own voice; lower the threshold risk by
+  using headphones or turning "Konuşunca sus" off (F6 still interrupts).
+- Weather location comes from the public IP (no account, no key). If those free endpoints are unreachable the
+  desktop line simply omits weather. Battery info appears only on devices that report a battery.
+- Windows OCR uses the recognizer for the current user's languages; Turkish OCR is present on this machine.
+- The mesh/UI of Mate Engine is upstream; the companion is designed to work with `Mate Engine Main` (chat,
+  voice, screen, desktop) and `Mate Engine Update` (strolling). In the Editor the stroller moves the Editor
+  window; always test walking in the built player.
+- Licences: Mate Engine is MatePro v2.1 + AGPL; Open-LLM-VTuber is MIT (ideas for Emel, persona, proactive
+  speech and barge-in; the Vosk/Emel pipeline is written here); DesktopCompanion has no licence file, so only
+  its idea (random walk + pause) was applied through Mate Engine's existing locomotion controller; Gemma has
+  its own terms; edge-tts, Vosk, Pillow, psutil, winsdk, Open-Meteo/ip-api are free services/packages.
