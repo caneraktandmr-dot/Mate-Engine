@@ -7,6 +7,8 @@ scene loads, so no prefab or scene changes are needed. Press **F8** in the game 
 
 - **Diary**: every AI reply is saved with the player message that caused it.
 - **Memory**: notes you add are appended to the LLM system prompt, so the companion keeps them.
+- **Persona**: a short personality text you type in the panel is appended to the system prompt (idea from Open-LLM-VTuber).
+- **Proactive speech**: optional; after the chosen number of idle minutes the companion starts a short Turkish message on its own and speaks it. Off by default (idea from Open-LLM-VTuber).
 - **Voice**: replies are spoken through the Turkish **Emel** voice (`tr-TR-EmelNeural`) using the free
   [edge-tts](https://github.com/rany2/edge-tts) helper. This needs `python` and `pip install edge-tts`, plus internet.
   If Emel cannot be produced, it falls back to a local [pocket-tts](https://github.com/kyutai-labs/pocket-tts) server.
