@@ -61,7 +61,8 @@ public class MateCompanionExtras : MonoBehaviour
     const string MemoryHeader = "### Kalici hafiza (kullanici hakkinda)";
     const string DiaryHeader = "### Gunluk ozeti (en yeni kayitlar)";
     const string PersonaHeader = "### Karakter (kisilik)";
-    const string ProactivePrompt = "Kullanici bir suredir sessiz. Ona kisa, sicak, dogal bir Turkce cumleyle kendiliginden seslen. Onceki konusmayi hatirlayabilir, halini sorabilir ya da kisa bir dusunceni paylasabilirsin. Soru sormak zorunda degilsin.";
+    const string ProactivePrompt = "Kullanici bir suredir sessiz. Sen Turkce konusan sicak, kisa ve dogal bir yol arkadasisin. Ona tek bir kisa Turkce cumleyle kendiliginden seslen; tekrar etme, Ingilizce yazma. Ornek: 'Biraz sessizsin, iyi misin?'";
+    const string DefaultPersona = "Sen kullaniciyla Turkce konusan sicak, kisa ve dogal bir yol arkadasisin. Her yanitta tek, akici ve tekrarsiz bir karsilik ver; kullanicinin yazdigi dilde konus.";
     const string FileName = "companion_extras.json";
 
     SaveData data = new SaveData();
@@ -103,6 +104,7 @@ public class MateCompanionExtras : MonoBehaviour
     {
         Load();
         loaded = true;
+        proactiveEnabled = data.proactiveEnabled;
         personaDraft = data.persona ?? "";
         proactiveDraft = Mathf.Clamp(data.proactiveMinutes, 1, 240).ToString();
         strollDraft = Mathf.Clamp(data.strollPauseSeconds, 1f, 60f).ToString("0");
@@ -121,6 +123,16 @@ public class MateCompanionExtras : MonoBehaviour
             mate = FindCompanionLLM();
             if (mate != null && basePrompt == null)
             {
+                // The scene leaves the chat role names empty, which produces broken prompts ("<|start_header_id|><|end_header_id|>").
+                // LLMCharacter defaults are "user" and "assistant"; restore them when empty and start with a clean history.
+                bool namesFixed = false;
+                if (string.IsNullOrEmpty(mate.playerName)) { mate.playerName = "user"; namesFixed = true; }
+                if (string.IsNullOrEmpty(mate.AIName)) { mate.AIName = "assistant"; namesFixed = true; }
+                if (namesFixed)
+                {
+                    Debug.Log("[Mate Companion] LLM sohbet rolleri bos oldugu icin varsayilanlarla dolduruldu (user/assistant).");
+                    mate.SetPrompt(mate.prompt ?? "", true);
+                }
                 basePrompt = mate.prompt ?? "";
                 seenChatCount = mate.chat != null ? mate.chat.Count : 0;
                 lastActivityAt = Time.realtimeSinceStartup;
@@ -224,14 +236,18 @@ public class MateCompanionExtras : MonoBehaviour
                 if (chat[j].role == mate.AIName) break;
             }
 
+            string note = "";
+            if (userText == ProactivePrompt) { userText = ""; note = "Kendiliginden"; }
+
             data.diary.Insert(0, new DiaryEntry
             {
                 time = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
                 user = userText,
                 mate = chat[i].content,
-                note = ""
+                note = note
             });
             if (data.diary.Count > 300) data.diary.RemoveRange(300, data.diary.Count - 300);
+            Debug.Log("[Mate Companion] Sohbet yaniti yakalandi (" + (chat[i].content != null ? chat[i].content.Length : 0) + " karakter), gunluge yazildi ve seslendiriliyor.");
 
             Speak(chat[i].content);
         }
@@ -249,7 +265,8 @@ public class MateCompanionExtras : MonoBehaviour
 
         var sb = new StringBuilder(basePrompt.TrimEnd());
         string persona = (data.persona ?? "").Trim();
-        if (persona.Length > 0) sb.Append("\n\n").Append(PersonaHeader).Append('\n').Append(persona);
+        if (persona.Length == 0) persona = DefaultPersona;
+        sb.Append("\n\n").Append(PersonaHeader).Append('\n').Append(persona);
         int memCount = Mathf.Min(data.memories.Count, maxMemoriesInPrompt);
         if (memCount > 0)
         {
@@ -309,8 +326,32 @@ public class MateCompanionExtras : MonoBehaviour
         }
 
         Debug.Log("[Mate Companion] Kendiliginden konusma baslatildi.");
-        var task = mate.Chat(ProactivePrompt, null, null, false);
-        while (!task.IsCompleted) yield return null;
+        // Keep unprompted messages short: the scene's numPredict is unlimited (-1), so cap it for this request.
+        int originalPredict = mate.numPredict;
+        float originalTemperature = mate.temperature;
+        float originalTopP = mate.topP;
+        const int maxProactiveTokens = 96;
+        if (originalPredict < 0 || originalPredict > maxProactiveTokens) mate.numPredict = maxProactiveTokens;
+        if (mate.temperature < 0.6f) mate.temperature = 0.7f;
+        if (mate.topP < 0.92f) mate.topP = 0.95f;
+
+        var task = mate.Chat(ProactivePrompt, null, null, true);
+        float deadline = Time.realtimeSinceStartup + 120f;
+        while (!task.IsCompleted && Time.realtimeSinceStartup < deadline) yield return null;
+
+        if (!task.IsCompleted)
+        {
+            Debug.LogWarning("[Mate Companion] Kendiliginden konusma zaman asimina ugradi.");
+            mate.numPredict = originalPredict;
+            mate.temperature = originalTemperature;
+            mate.topP = originalTopP;
+            proactiveBusy = false;
+            lastActivityAt = Time.realtimeSinceStartup;
+            yield break;
+        }
+        mate.numPredict = originalPredict;
+        mate.temperature = originalTemperature;
+        mate.topP = originalTopP;
 
         if (task.IsFaulted || task.IsCanceled)
         {
@@ -323,21 +364,7 @@ public class MateCompanionExtras : MonoBehaviour
         string reply = task.Result;
         lastActivityAt = Time.realtimeSinceStartup;
         proactiveBusy = false;
-        Debug.Log("[Mate Companion] Kendiliginden konusma yaniti alindi: " + (reply != null ? reply.Length : 0) + " karakter.");
-
-        if (!string.IsNullOrWhiteSpace(reply))
-        {
-            data.diary.Insert(0, new DiaryEntry
-            {
-                time = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
-                user = "",
-                mate = reply,
-                note = "Kendiliginden"
-            });
-            if (data.diary.Count > 300) data.diary.RemoveRange(300, data.diary.Count - 300);
-            Save();
-            Speak(reply);
-        }
+        Debug.Log("[Mate Companion] Kendiliginden konusma yaniti alindi: " + (reply != null ? reply.Length : 0) + " karakter. Yanit sohbet listesine eklendi; WatchChat gunluge yazip seslendirecek.");
     }
 
     // ---------- idle stroll (idea from DesktopCompanion) ----------
