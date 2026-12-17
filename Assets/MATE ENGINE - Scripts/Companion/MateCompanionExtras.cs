@@ -28,6 +28,9 @@ public class MateCompanionExtras : MonoBehaviour
     {
         public List<string> memories = new List<string>();
         public List<DiaryEntry> diary = new List<DiaryEntry>();
+        public string persona = "";
+        public bool proactiveEnabled = false;
+        public int proactiveMinutes = 15;
     }
 
     [Header("Panel")]
@@ -53,6 +56,8 @@ public class MateCompanionExtras : MonoBehaviour
 
     const string MemoryHeader = "### Kalici hafiza (kullanici hakkinda)";
     const string DiaryHeader = "### Gunluk ozeti (en yeni kayitlar)";
+    const string PersonaHeader = "### Karakter (kisilik)";
+    const string ProactivePrompt = "Kullanici bir suredir sessiz. Ona kisa, sicak, dogal bir Turkce cumleyle kendiliginden seslen. Onceki konusmayi hatirlayabilir, halini sorabilir ya da kisa bir dusunceni paylasabilirsin. Soru sormak zorunda degilsin.";
     const string FileName = "companion_extras.json";
 
     SaveData data = new SaveData();
@@ -61,10 +66,16 @@ public class MateCompanionExtras : MonoBehaviour
     int seenChatCount = -1;
     bool showPanel;
     bool loaded;
-    Rect windowRect = new Rect(60, 60, 460, 560);
+    Rect windowRect = new Rect(60, 60, 470, 640);
     Vector2 scroll;
     string memoryDraft = "";
     string noteDraft = "";
+    string personaDraft = "";
+    string proactiveDraft = "";
+    bool proactiveEnabled;
+    bool proactiveBusy;
+    float lastActivityAt;
+    float nextProactiveAt;
 
     AudioSource audioSource;
     Coroutine speechRoutine;
@@ -83,10 +94,14 @@ public class MateCompanionExtras : MonoBehaviour
     {
         Load();
         loaded = true;
+        personaDraft = data.persona ?? "";
+        proactiveDraft = Mathf.Clamp(data.proactiveMinutes, 1, 240).ToString();
+        lastActivityAt = Time.realtimeSinceStartup;
+        nextProactiveAt = 0f;
         audioSource = gameObject.AddComponent<AudioSource>();
         audioSource.playOnAwake = false;
         audioSource.volume = Mathf.Clamp01(volume);
-        Debug.Log("[Mate Companion] loaded, memories=" + data.memories.Count + ", diary=" + data.diary.Count);
+        Debug.Log("[Mate Companion] loaded, memories=" + data.memories.Count + ", diary=" + data.diary.Count + ", proactive=" + data.proactiveEnabled);
     }
 
     void Update()
@@ -98,11 +113,24 @@ public class MateCompanionExtras : MonoBehaviour
             {
                 basePrompt = mate.prompt ?? "";
                 seenChatCount = mate.chat != null ? mate.chat.Count : 0;
+                lastActivityAt = Time.realtimeSinceStartup;
                 ApplyMemoryToPrompt();
             }
         }
 
         if (mate != null) WatchChat();
+
+        if (mate != null && proactiveEnabled && !proactiveBusy && speechRoutine == null && Time.realtimeSinceStartup >= nextProactiveAt)
+        {
+            bool audioBusy = audioSource != null && audioSource.isPlaying;
+            float idleSeconds = Mathf.Max(1, data.proactiveMinutes) * 60f;
+            if (!audioBusy && Time.realtimeSinceStartup - lastActivityAt >= idleSeconds)
+            {
+                nextProactiveAt = Time.realtimeSinceStartup + 60f;
+                proactiveBusy = true;
+                StartCoroutine(ProactiveRoutine());
+            }
+        }
 
         if (Input.GetKeyDown(panelKey))
         {
@@ -157,6 +185,7 @@ public class MateCompanionExtras : MonoBehaviour
         }
 
         seenChatCount = chat.Count;
+        lastActivityAt = Time.realtimeSinceStartup;
         Save();
     }
 
@@ -167,6 +196,8 @@ public class MateCompanionExtras : MonoBehaviour
         if (mate == null || basePrompt == null) return;
 
         var sb = new StringBuilder(basePrompt.TrimEnd());
+        string persona = (data.persona ?? "").Trim();
+        if (persona.Length > 0) sb.Append("\n\n").Append(PersonaHeader).Append('\n').Append(persona);
         int memCount = Mathf.Min(data.memories.Count, maxMemoriesInPrompt);
         if (memCount > 0)
         {
@@ -202,6 +233,46 @@ public class MateCompanionExtras : MonoBehaviour
     {
         if (string.IsNullOrEmpty(text) || text.Length <= max) return text;
         return text.Substring(0, max) + "...";
+    }
+
+    // ---------- proactive speaking ----------
+
+    IEnumerator ProactiveRoutine()
+    {
+        if (mate == null)
+        {
+            proactiveBusy = false;
+            yield break;
+        }
+
+        var task = mate.Chat(ProactivePrompt, null, null, false);
+        while (!task.IsCompleted) yield return null;
+
+        if (task.IsFaulted || task.IsCanceled)
+        {
+            Debug.LogWarning("[Mate Companion] Kendiliginden konusma istegi tamamlanamadi.");
+            proactiveBusy = false;
+            lastActivityAt = Time.realtimeSinceStartup;
+            yield break;
+        }
+
+        string reply = task.Result;
+        lastActivityAt = Time.realtimeSinceStartup;
+        proactiveBusy = false;
+
+        if (!string.IsNullOrWhiteSpace(reply))
+        {
+            data.diary.Insert(0, new DiaryEntry
+            {
+                time = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
+                user = "",
+                mate = reply,
+                note = "Kendiliginden"
+            });
+            if (data.diary.Count > 300) data.diary.RemoveRange(300, data.diary.Count - 300);
+            Save();
+            Speak(reply);
+        }
     }
 
     // ---------- text to speech (Emel via edge-tts, pocket-tts fallback) ----------
@@ -493,6 +564,9 @@ public class MateCompanionExtras : MonoBehaviour
             {
                 data.memories = parsed.memories ?? new List<string>();
                 data.diary = parsed.diary ?? new List<DiaryEntry>();
+                data.persona = parsed.persona ?? "";
+                data.proactiveEnabled = parsed.proactiveEnabled;
+                data.proactiveMinutes = parsed.proactiveMinutes > 0 ? parsed.proactiveMinutes : 15;
             }
         }
         catch (Exception e)
@@ -533,8 +607,18 @@ public class MateCompanionExtras : MonoBehaviour
     void DrawWindow(int id)
     {
         GUILayout.Space(4);
-        scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(470));
+        scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(450));
 
+        GUILayout.Label("== Karakter (kisilik) ==");
+        personaDraft = GUILayout.TextField(personaDraft ?? "", GUILayout.MinHeight(28));
+        if (GUILayout.Button("Karakteri kaydet"))
+        {
+            data.persona = (personaDraft ?? "").Trim();
+            ApplyMemoryToPrompt();
+            Save();
+        }
+
+        GUILayout.Space(6);
         GUILayout.Label("== Hafiza notlari ==");
         memoryDraft = GUILayout.TextField(memoryDraft ?? "", GUILayout.MinHeight(28));
         GUILayout.BeginHorizontal();
@@ -599,6 +683,20 @@ public class MateCompanionExtras : MonoBehaviour
         GUILayout.Space(6);
 
         speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir");
+        GUILayout.BeginHorizontal();
+        proactiveEnabled = GUILayout.Toggle(proactiveEnabled, " Kendiliginden konus:", GUILayout.Width(190));
+        proactiveDraft = GUILayout.TextField(proactiveDraft ?? "", GUILayout.Width(44));
+        GUILayout.Label("dk sessizlikte");
+        GUILayout.EndHorizontal();
+        int parsedMinutes;
+        int newMinutes = int.TryParse((proactiveDraft ?? "").Trim(), out parsedMinutes) ? Mathf.Clamp(parsedMinutes, 1, 240) : data.proactiveMinutes;
+        if (newMinutes != data.proactiveMinutes || proactiveEnabled != data.proactiveEnabled)
+        {
+            data.proactiveMinutes = newMinutes;
+            data.proactiveEnabled = proactiveEnabled;
+            lastActivityAt = Time.realtimeSinceStartup;
+            Save();
+        }
         bool emelOn = string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase);
         GUILayout.BeginHorizontal();
         if (GUILayout.Button(emelOn ? "Motor: Emel (Turkce)" : "Motor: pocket-tts (yerel)"))
