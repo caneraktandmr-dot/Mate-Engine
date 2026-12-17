@@ -33,9 +33,15 @@ public class MateCompanionExtras : MonoBehaviour
     [Header("Panel")]
     public KeyCode panelKey = KeyCode.F8;
 
-    [Header("Voice (pocket-tts)")]
+    [Header("Voice (Emel / pocket-tts)")]
     public bool speakReplies = true;
     [Range(0f, 1f)] public float volume = 1f;
+    // "emel": Turkish Emel voice through the edge-tts helper (needs internet).
+    // "pocket": local pocket-tts server (offline, English phonetics).
+    public string ttsEngine = "emel";
+    public string emelVoice = "tr-TR-EmelNeural";
+    // Optional: full path to python.exe that has edge-tts installed.
+    public string edgeTtsPython = "";
     public string ttsServerUrl = "http://127.0.0.1:8791";
     public string ttsVoice = "alba";
     // Optional: full path to pocket-tts.exe. When empty it is searched next to the game and in AppData.
@@ -198,22 +204,107 @@ public class MateCompanionExtras : MonoBehaviour
         return text.Substring(0, max) + "...";
     }
 
-    // ---------- text to speech (pocket-tts) ----------
+    // ---------- text to speech (Emel via edge-tts, pocket-tts fallback) ----------
 
     void Speak(string text)
     {
         if (!speakReplies || string.IsNullOrWhiteSpace(text)) return;
         StopSpeaking();
-        speechRoutine = StartCoroutine(SpeakRoutine(CleanForSpeech(text)));
+        string clean = CleanForSpeech(text);
+        if (string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase))
+            speechRoutine = StartCoroutine(SpeakEmelRoutine(clean));
+        else
+            speechRoutine = StartCoroutine(SpeakPocketRoutine(clean));
     }
 
-    IEnumerator SpeakRoutine(string text)
+    IEnumerator SpeakEmelRoutine(string text)
+    {
+        string python = ResolvePython();
+        if (python == null)
+        {
+            Debug.LogWarning("[Mate Companion] edge-tts icin python bulunamadi, pocket-tts'e geciliyor.");
+            speechRoutine = StartCoroutine(SpeakPocketRoutine(text));
+            yield break;
+        }
+
+        string dir = Path.Combine(Application.temporaryCachePath, "mate_emel");
+        string textPath = Path.Combine(dir, "text.txt");
+        string mediaPath = Path.Combine(dir, "voice.mp3");
+        try
+        {
+            Directory.CreateDirectory(dir);
+            if (File.Exists(mediaPath)) File.Delete(mediaPath);
+            File.WriteAllText(textPath, text, Encoding.UTF8);
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[Mate Companion] Emel gecici dosyalari yazilamadi: " + e.Message);
+            speechRoutine = null;
+            yield break;
+        }
+
+        System.Diagnostics.Process edgeProcess = null;
+        try
+        {
+            string voice = string.IsNullOrEmpty(emelVoice) ? "tr-TR-EmelNeural" : emelVoice;
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = python,
+                Arguments = "-m edge_tts --voice " + voice + " --file \"" + textPath + "\" --write-media \"" + mediaPath + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = dir
+            };
+            edgeProcess = System.Diagnostics.Process.Start(psi);
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[Mate Companion] Emel sesi baslatilamadi: " + e.Message);
+        }
+
+        if (edgeProcess == null)
+        {
+            speechRoutine = StartCoroutine(SpeakPocketRoutine(text));
+            yield break;
+        }
+
+        float deadline = Time.realtimeSinceStartup + 45f;
+        while (Time.realtimeSinceStartup < deadline)
+        {
+            bool exited = false;
+            try { exited = edgeProcess.HasExited; } catch { exited = true; }
+            if (exited) break;
+            yield return null;
+        }
+
+        bool ok = false;
+        try
+        {
+            if (!edgeProcess.HasExited) edgeProcess.Kill();
+            else ok = edgeProcess.ExitCode == 0;
+        }
+        catch { /* process may already be gone */ }
+        try { edgeProcess.Dispose(); } catch { }
+
+        if (!ok || !File.Exists(mediaPath) || new FileInfo(mediaPath).Length == 0)
+        {
+            Debug.LogWarning("[Mate Companion] Emel sesi uretilemedi, pocket-tts deneniyor.");
+            speechRoutine = StartCoroutine(SpeakPocketRoutine(text));
+            yield break;
+        }
+
+        yield return PlayClipFileRoutine(mediaPath, AudioType.MPEG, "Emel");
+        speechRoutine = null;
+    }
+
+    IEnumerator SpeakPocketRoutine(string text)
     {
         EnsureTtsServer();
 
         string url = (ttsServerUrl ?? "http://127.0.0.1:8791").TrimEnd('/') + "/tts";
         string body = "text=" + Uri.EscapeDataString(text) + "&voice=" + Uri.EscapeDataString(ttsVoice ?? "");
 
+        string path = Path.Combine(Application.temporaryCachePath, "mate_tts.wav");
         using (var request = new UnityWebRequest(url, "POST"))
         {
             request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
@@ -230,7 +321,6 @@ public class MateCompanionExtras : MonoBehaviour
                 yield break;
             }
 
-            string path = Path.Combine(Application.temporaryCachePath, "mate_tts.wav");
             try { File.WriteAllBytes(path, request.downloadHandler.data); }
             catch (Exception e)
             {
@@ -238,31 +328,58 @@ public class MateCompanionExtras : MonoBehaviour
                 speechRoutine = null;
                 yield break;
             }
-
-            using (var clipRequest = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, AudioType.WAV))
-            {
-                yield return clipRequest.SendWebRequest();
-                if (clipRequest.result != UnityWebRequest.Result.Success)
-                {
-                    Debug.LogWarning("[Mate Companion] Ses yuklenemedi: " + clipRequest.error);
-                    speechRoutine = null;
-                    yield break;
-                }
-
-                var handler = clipRequest.downloadHandler as DownloadHandlerAudioClip;
-                AudioClip clip = handler != null ? handler.audioClip : null;
-                if (clip == null)
-                {
-                    Debug.LogWarning("[Mate Companion] pocket-tts sesi bos dondu.");
-                    speechRoutine = null;
-                    yield break;
-                }
-
-                audioSource.volume = Mathf.Clamp01(volume);
-                audioSource.PlayOneShot(clip);
-            }
         }
+
+        yield return PlayClipFileRoutine(path, AudioType.WAV, "pocket-tts");
         speechRoutine = null;
+    }
+
+    IEnumerator PlayClipFileRoutine(string path, AudioType type, string label)
+    {
+        using (var clipRequest = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, type))
+        {
+            yield return clipRequest.SendWebRequest();
+            if (clipRequest.result != UnityWebRequest.Result.Success)
+            {
+                Debug.LogWarning("[Mate Companion] " + label + " sesi yuklenemedi: " + clipRequest.error);
+                yield break;
+            }
+
+            var handler = clipRequest.downloadHandler as DownloadHandlerAudioClip;
+            AudioClip clip = handler != null ? handler.audioClip : null;
+            if (clip == null)
+            {
+                Debug.LogWarning("[Mate Companion] " + label + " sesi bos dondu.");
+                yield break;
+            }
+
+            audioSource.volume = Mathf.Clamp01(volume);
+            audioSource.PlayOneShot(clip);
+        }
+    }
+
+    string ResolvePython()
+    {
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(edgeTtsPython)) candidates.Add(edgeTtsPython);
+        string fromEnv = Environment.GetEnvironmentVariable("EDGE_TTS_PYTHON");
+        if (!string.IsNullOrEmpty(fromEnv)) candidates.Add(fromEnv);
+
+        string data = Application.dataPath;
+        candidates.Add(Path.Combine(data, "..", "python", "python.exe"));
+        candidates.Add(Path.Combine(data, "..", "PocketTTS", "python.exe"));
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        candidates.Add(Path.Combine(localAppData, "Programs", "Python", "Python312", "python.exe"));
+        candidates.Add(Path.Combine(localAppData, "Programs", "Python", "Python313", "python.exe"));
+        candidates.Add(Path.Combine(localAppData, "Programs", "Python", "Python311", "python.exe"));
+        candidates.Add(Path.Combine(localAppData, "Programs", "Python", "Python310", "python.exe"));
+
+        foreach (var c in candidates)
+        {
+            try { if (!string.IsNullOrEmpty(c) && File.Exists(c)) return Path.GetFullPath(c); }
+            catch { /* ignore bad path */ }
+        }
+        return null;
     }
 
     void EnsureTtsServer()
@@ -481,18 +598,24 @@ public class MateCompanionExtras : MonoBehaviour
         GUILayout.EndScrollView();
         GUILayout.Space(6);
 
-        speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir (pocket-tts)");
+        speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir");
+        bool emelOn = string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase);
         GUILayout.BeginHorizontal();
-        GUILayout.Label("Ses:", GUILayout.Width(36));
-        ttsVoice = GUILayout.TextField(ttsVoice ?? "", GUILayout.Width(120));
-        GUILayout.Label("Sunucu:", GUILayout.Width(52));
-        ttsServerUrl = GUILayout.TextField(ttsServerUrl ?? "", GUILayout.ExpandWidth(true));
+        if (GUILayout.Button(emelOn ? "Motor: Emel (Turkce)" : "Motor: pocket-tts (yerel)"))
+        {
+            ttsEngine = emelOn ? "pocket" : "emel";
+            emelOn = !emelOn;
+        }
+        GUILayout.Label(emelOn ? "Ses:" : "pocket sesi:", GUILayout.Width(70));
+        if (emelOn) emelVoice = GUILayout.TextField(emelVoice ?? "", GUILayout.ExpandWidth(true));
+        else ttsVoice = GUILayout.TextField(ttsVoice ?? "", GUILayout.ExpandWidth(true));
         GUILayout.EndHorizontal();
+        GUILayout.Label(emelOn ? "Emel, Microsoft'un Turkce sesidir (edge-tts, internet gerekir)." : "pocket-tts yereldir; sunucu adresi: " + ttsServerUrl);
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Sesi durdur")) StopSpeaking();
         if (GUILayout.Button("Paneli kapat")) showPanel = false;
         GUILayout.EndHorizontal();
-        GUILayout.Label("F8: paneli ac/kapat. Ses icin pocket-tts sunucusu gerekir. Veriler yalnizca bu bilgisayarda saklanir.");
+        GUILayout.Label("F8: paneli ac/kapat. Veriler yalnizca bu bilgisayarda saklanir.");
         GUI.DragWindow(new Rect(0, 0, 10000, 24));
     }
 
