@@ -13,6 +13,7 @@ scene loads, so no prefab or scene changes are needed. Press **F8** in the game 
   [edge-tts](https://github.com/rany2/edge-tts) helper. This needs `python` and `pip install edge-tts`, plus internet.
   If Emel cannot be produced, it falls back to a local [pocket-tts](https://github.com/kyutai-labs/pocket-tts) server.
 - Everything else is stored locally in `%USERPROFILE%\AppData\LocalLow\Shinymoon\MateEngineX\companion_extras.json`.
+- Press **F8** to open the panel, **F9** to test the voice, or use the "Ses testi" button in the panel.
 
 ## Voice setup
 

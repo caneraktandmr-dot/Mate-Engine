@@ -137,6 +137,8 @@ public class MateCompanionExtras : MonoBehaviour
             showPanel = !showPanel;
             Debug.Log("[Mate Companion] panel=" + showPanel);
         }
+
+        if (Input.GetKeyDown(KeyCode.F9)) TestVoice();
     }
 
     void OnApplicationQuit()
@@ -281,7 +283,17 @@ public class MateCompanionExtras : MonoBehaviour
     {
         if (!speakReplies || string.IsNullOrWhiteSpace(text)) return;
         StopSpeaking();
-        string clean = CleanForSpeech(text);
+        StartSpeaking(CleanForSpeech(text));
+    }
+
+    void TestVoice()
+    {
+        StopSpeaking();
+        StartSpeaking(CleanForSpeech("Merhaba! Ben senin yoldaşınım. Sesimi böyle duyacaksın."));
+    }
+
+    void StartSpeaking(string clean)
+    {
         if (string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase))
             speechRoutine = StartCoroutine(SpeakEmelRoutine(clean));
         else
@@ -426,6 +438,7 @@ public class MateCompanionExtras : MonoBehaviour
 
             audioSource.volume = Mathf.Clamp01(volume);
             audioSource.PlayOneShot(clip);
+            Debug.Log("[Mate Companion] Ses oynatiliyor (" + label + "): " + clip.length.ToString("0.0") + " sn");
         }
     }
 
@@ -710,10 +723,11 @@ public class MateCompanionExtras : MonoBehaviour
         GUILayout.EndHorizontal();
         GUILayout.Label(emelOn ? "Emel, Microsoft'un Turkce sesidir (edge-tts, internet gerekir)." : "pocket-tts yereldir; sunucu adresi: " + ttsServerUrl);
         GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Ses testi")) TestVoice();
         if (GUILayout.Button("Sesi durdur")) StopSpeaking();
         if (GUILayout.Button("Paneli kapat")) showPanel = false;
         GUILayout.EndHorizontal();
-        GUILayout.Label("F8: paneli ac/kapat. Veriler yalnizca bu bilgisayarda saklanir.");
+        GUILayout.Label("F8: paneli ac/kapat. F9: ses testi. Veriler yalnizca bu bilgisayarda saklanir.");
         GUI.DragWindow(new Rect(0, 0, 10000, 24));
     }
 
