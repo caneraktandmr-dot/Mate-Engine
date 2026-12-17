@@ -11,6 +11,8 @@ offline abilities without any paid service or login:
   /desktop         GET   clock, battery, weather (Open-Meteo, free/no key), now playing
   /tts             POST  text -> MP3 (edge-tts, Emel by default) for the web clone
   /companion-data  GET/POST shared diary + memory file used by both UIs
+  /wake/*          hands-free wake word listening ("Yuki") with Vosk + sounddevice
+  /telegram/*      optional personal Telegram bot bridge (token entered by the user)
 
 All heavy libraries are imported lazily so the helper still starts (and that
 feature simply reports itself unavailable) when a package is missing.
@@ -28,14 +30,16 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.3"
+VERSION = "1.4"
 HERE = Path(__file__).resolve().parent
 VOSK_MODEL_NAME = "vosk-model-small-tr-0.3"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -586,6 +590,553 @@ def companion_data_public(data: dict) -> dict:
     }
 
 
+# ------------------------------------------------------------- wake word (hands-free)
+
+_wake_cfg_lock = threading.Lock()
+_wake_enabled = False
+_wake_phrases = ["yuki"]
+_wake_error = ""
+_wake_thread = None
+_wake_stop = threading.Event()
+_wake_events = deque(maxlen=20)
+_wake_logged_start = False
+
+
+def _fold_tr(text: str) -> str:
+    lower = (text or "").replace("İ", "i").replace("I", "ı").lower()
+    return lower.translate(str.maketrans("ıüşğçö", "iusgco"))
+
+
+def _rec_text(js: str) -> str:
+    try:
+        obj = json.loads(js or "{}")
+    except Exception:
+        return ""
+    return re.sub(r"\s+", " ", str(obj.get("text") or obj.get("partial") or "")).strip()
+
+
+WAKE_ALIASES = {
+    # The small Turkish Vosk model hears the name "Yuki" in several ways ("hey ülke", "yılki", "yük ki"...).
+    # These aliases keep "Hey Yuki" usable with the offline model; a custom wake phrase can be set in the panel.
+    "yuki": ["yuki", "yüki", "yük ki", "yılki", "ülke", "ülkeyi", "ölkeyi", "yükü"],
+}
+
+
+def _wake_token_match(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    # Vosk's Turkish model often drops the final consonant ("yoldaş" -> "yolda").
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= 5 and longer.startswith(shorter)
+
+
+def wake_match(text: str, phrases) -> bool:
+    """True when the normalized text contains one of the wake phrases as whole token sequence."""
+    tokens = re.findall(r"[a-z0-9]+", _fold_tr(text))
+    if not tokens:
+        return False
+    for phrase in (phrases or []):
+        pt = [t for t in re.findall(r"[a-z0-9]+", _fold_tr(str(phrase))) if t]
+        if not pt or len(pt) > len(tokens):
+            continue
+        for i in range(0, len(tokens) - len(pt) + 1):
+            if all(_wake_token_match(tokens[i + k], pt[k]) for k in range(len(pt))):
+                return True
+    return False
+
+
+def _wake_expand_phrases(cleaned):
+    out = list(cleaned)
+    folded = {_fold_tr(p) for p in cleaned}
+    for key, aliases in WAKE_ALIASES.items():
+        if key in folded:
+            for alias in aliases:
+                if alias not in out:
+                    out.append(alias)
+    return out[:16]
+
+
+def wake_available():
+    if find_vosk_model() is None:
+        return False, "Vosk Turkce modeli bulunamadi (%s)." % VOSK_MODEL_NAME
+    try:
+        import sounddevice  # noqa: F401
+    except Exception:
+        return False, "sounddevice paketi yok; pip install sounddevice gerekir."
+    return True, ""
+
+
+def wake_status() -> dict:
+    ok, err = wake_available()
+    with _wake_cfg_lock:
+        enabled = bool(_wake_enabled)
+        phrases = list(_wake_phrases)
+        last_err = _wake_error
+    return {"ok": True, "available": ok, "enabled": enabled, "phrases": phrases,
+            "error": last_err or ("" if ok else err), "pending": len(_wake_events)}
+
+
+def wake_configure(enabled: bool, phrases=None) -> dict:
+    global _wake_enabled, _wake_phrases, _wake_error, _wake_thread
+    ok, err = wake_available()
+    cleaned = []
+    for p in (phrases or []):
+        s = re.sub(r"\s+", " ", str(p or "")).strip()
+        if s and s not in cleaned:
+            cleaned.append(s)
+    if enabled and not ok:
+        with _wake_cfg_lock:
+            _wake_enabled = False
+            _wake_error = err
+        return {"ok": False, "available": False, "enabled": False, "phrases": cleaned or _wake_phrases,
+                "error": err, "pending": 0}
+    with _wake_cfg_lock:
+        if cleaned:
+            _wake_phrases = _wake_expand_phrases(cleaned[:5])
+        _wake_enabled = bool(enabled)
+        if enabled and ok:
+            _wake_error = ""
+    if _wake_thread is None or not _wake_thread.is_alive():
+        _wake_thread = threading.Thread(target=_wake_loop, name="yoldas-wake", daemon=True)
+        _wake_thread.start()
+    return wake_status()
+
+
+def wake_pop_events() -> dict:
+    status = wake_status()
+    events = []
+    while True:
+        try:
+            events.append(_wake_events.popleft())
+        except IndexError:
+            break
+    status["events"] = events
+    return status
+
+
+class _WakeFileStream:
+    """Test double for the microphone: feeds a 16 kHz mono WAV file in real time, looping with a short gap.
+    Enabled only through MATE_WAKE_TEST_WAV for automated end-to-end tests on machines with a silent mic."""
+
+    def __init__(self, path: str, gap_seconds: float = 1.2):
+        with wave.open(path, "rb") as wf:
+            if wf.getframerate() != 16000 or wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                raise RuntimeError("Uyandirma test WAV'i 16 kHz mono 16-bit olmali.")
+            try:
+                lead = max(0.0, min(120.0, float(os.environ.get("MATE_WAKE_TEST_LEAD_SECONDS", "0") or "0")))
+            except Exception:
+                lead = 0.0
+            self._pcm = b"\x00" * int(16000 * lead) * 2 + wf.readframes(wf.getnframes()) + b"\x00" * int(16000 * gap_seconds) * 2
+        self._pos = 0
+        self._next_at = 0.0
+        self._loops_done = 0
+        try:
+            self._max_loops = max(0, int(os.environ.get("MATE_WAKE_TEST_LOOPS", "0") or "0"))
+        except Exception:
+            self._max_loops = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, frames: int):
+        now = time.monotonic()
+        if self._next_at <= 0.0:
+            self._next_at = now
+        elif now < self._next_at:
+            time.sleep(min(self._next_at - now, 1.0))
+        self._next_at = max(self._next_at, now) + frames / 16000.0
+        n = frames * 2
+        if self._max_loops and self._loops_done >= self._max_loops:
+            return b"\x00" * n, False
+        out = bytearray()
+        while len(out) < n:
+            take = min(n - len(out), len(self._pcm) - self._pos)
+            out += self._pcm[self._pos:self._pos + take]
+            self._pos += take
+            if self._pos >= len(self._pcm):
+                self._pos = 0
+                self._loops_done += 1
+        return bytes(out), False
+
+
+def _wake_loop() -> None:
+    global _wake_error, _wake_logged_start
+    while not _wake_stop.is_set():
+        with _wake_cfg_lock:
+            enabled = bool(_wake_enabled)
+        if not enabled:
+            time.sleep(0.15)
+            continue
+        model = _get_vosk_model()
+        if model is None:
+            with _wake_cfg_lock:
+                _wake_error = _vosk_error or "Vosk modeli hazir degil."
+            time.sleep(1.0)
+            continue
+        try:
+            import sounddevice as sd
+            from vosk import KaldiRecognizer
+        except Exception as e:
+            with _wake_cfg_lock:
+                _wake_error = "Uyandirma paketleri eksik: %s" % e
+            time.sleep(1.5)
+            continue
+        try:
+            rec = KaldiRecognizer(model, 16000)
+            triggered = False
+            wake_at = 0.0
+            test_wav = os.environ.get("MATE_WAKE_TEST_WAV") or ""
+            if test_wav and os.path.exists(test_wav):
+                if not _wake_logged_start:
+                    log("Uyandirma test modu: mikrofon yerine WAV okunuyor: " + test_wav)
+                stream = _WakeFileStream(test_wav)
+            else:
+                stream = sd.RawInputStream(samplerate=16000, blocksize=2000, dtype="int16", channels=1)
+            with stream:
+                with _wake_cfg_lock:
+                    _wake_error = ""
+                if not _wake_logged_start:
+                    _wake_logged_start = True
+                    log("Uyandirma dinlemesi basladi (mikrofon acik).")
+                while not _wake_stop.is_set():
+                    with _wake_cfg_lock:
+                        enabled = bool(_wake_enabled)
+                        phrases = list(_wake_phrases)
+                    if not enabled:
+                        break
+                    frames, _overflow = stream.read(2000)
+                    raw = bytes(frames)
+                    if triggered:
+                        if rec.AcceptWaveform(raw):
+                            text = _rec_text(rec.Result())
+                            if text:
+                                _wake_events.append({"type": "utterance", "text": text})
+                                log("Uyandirma sonrasi duyulan: " + text[:120])
+                                triggered = False
+                                rec = KaldiRecognizer(model, 16000)
+                        elif time.monotonic() - wake_at > 7.0:
+                            text = _rec_text(rec.FinalResult())
+                            if text:
+                                _wake_events.append({"type": "utterance", "text": text})
+                                log("Uyandirma sonrasi duyulan: " + text[:120])
+                            triggered = False
+                            rec = KaldiRecognizer(model, 16000)
+                        continue
+                    final = rec.AcceptWaveform(raw)
+                    partial = _rec_text(rec.PartialResult())
+                    if wake_match(partial, phrases):
+                        _wake_events.append({"type": "wake", "text": ""})
+                        log("Uyandirma kelimesi duyuldu: " + partial[:80])
+                        triggered = True
+                        wake_at = time.monotonic()
+                        rec = KaldiRecognizer(model, 16000)
+                    elif final:
+                        text = _rec_text(rec.Result())
+                        if wake_match(text, phrases):
+                            _wake_events.append({"type": "wake", "text": ""})
+                            log("Uyandirma kelimesi duyuldu: " + text[:80])
+                            triggered = True
+                            wake_at = time.monotonic()
+                            rec = KaldiRecognizer(model, 16000)
+        except Exception as e:
+            if _wake_stop.is_set():
+                break
+            msg = "Uyandirma mikrofonu acilamadi: %s" % e
+            with _wake_cfg_lock:
+                first = _wake_error != msg
+                _wake_error = msg
+            if first:
+                log(msg)
+            time.sleep(1.5)
+
+
+# ------------------------------------------------------- Telegram bridge (optional, personal bot)
+
+TG_API_BASE = os.environ.get("MATE_TELEGRAM_API", "https://api.telegram.org").rstrip("/")
+_tg_lock = threading.RLock()
+_tg_inbox = deque(maxlen=30)
+_tg_thread = None
+_tg_stop = threading.Event()
+_tg_gen = 0
+_tg_loaded = False
+_tg = {"token": "", "chat_id": 0, "enabled": False, "offset": 0, "username": "", "last_error": ""}
+
+
+def _tg_config_path() -> Path:
+    return data_dir() / "telegram_config.json"
+
+
+def _tg_save_locked() -> None:
+    try:
+        p = _tg_config_path()
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({
+            "token": _tg.get("token") or "", "chat_id": _tg.get("chat_id") or 0,
+            "enabled": bool(_tg.get("enabled")), "offset": _tg.get("offset") or 0,
+            "username": _tg.get("username") or "",
+        }, ensure_ascii=False), encoding="utf-8")
+        try:
+            if p.exists():
+                p.unlink()
+            tmp.replace(p)
+        except Exception:
+            p.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+    except Exception as e:
+        log("Telegram ayarlari kaydedilemedi: %s" % type(e).__name__)
+
+
+def _tg_load() -> None:
+    global _tg_loaded
+    with _tg_lock:
+        if _tg_loaded:
+            return
+        _tg_loaded = True
+        try:
+            p = _tg_config_path()
+            if p.exists():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                _tg["token"] = str(d.get("token") or "").strip()
+                _tg["chat_id"] = int(d.get("chat_id") or 0)
+                _tg["enabled"] = bool(d.get("enabled", False))
+                _tg["offset"] = int(d.get("offset") or 0)
+                _tg["username"] = str(d.get("username") or "")
+        except Exception:
+            pass
+        env_token = (os.environ.get("MATE_TELEGRAM_TOKEN") or "").strip()
+        if env_token:
+            if env_token != _tg.get("token"):
+                _tg["token"] = env_token
+                _tg["chat_id"] = 0
+                _tg["offset"] = 0
+                _tg["username"] = ""
+            _tg["enabled"] = True
+
+
+def _tg_ensure_thread() -> None:
+    global _tg_thread
+    if _tg_thread is None or not _tg_thread.is_alive():
+        _tg_thread = threading.Thread(target=_tg_loop, name="yoldas-telegram", daemon=True)
+        _tg_thread.start()
+
+
+def _tg_api_raw(token: str, method: str, payload=None, timeout: float = 15.0):
+    url = TG_API_BASE + "/bot" + token + "/" + method
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "User-Agent": "YoldasCompanion/1.4"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            obj = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        desc = ""
+        try:
+            desc = json.loads(e.read().decode("utf-8", "replace")).get("description", "")
+        except Exception:
+            desc = ""
+        raise RuntimeError("Telegram API hatasi (%s)%s" % (e.code, ": " + str(desc) if desc else ""))
+    except Exception as e:
+        msg = str(getattr(e, "reason", e))
+        if token:
+            msg = msg.replace(token, "***")
+        raise RuntimeError("Telegram'a ulasilamadi: " + msg[:160])
+    if not isinstance(obj, dict) or not obj.get("ok"):
+        desc = obj.get("description") if isinstance(obj, dict) else ""
+        raise RuntimeError("Telegram: " + str(desc or "bilinmeyen hata"))
+    return obj.get("result")
+
+
+def _tg_send_raw(token: str, chat_id: int, text: str) -> None:
+    _tg_api_raw(token, "sendMessage", {"chat_id": int(chat_id), "text": (text or "")[:4000]}, 15)
+
+
+def telegram_status() -> dict:
+    _tg_load()
+    with _tg_lock:
+        return {
+            "ok": True, "enabled": bool(_tg["enabled"]), "has_token": bool(_tg["token"]),
+            "paired": bool(_tg["chat_id"]), "username": _tg["username"] or "",
+            "last_error": _tg["last_error"] or "", "pending": len(_tg_inbox),
+        }
+
+
+def telegram_configure(token=None, enabled: bool = True) -> dict:
+    global _tg_gen
+    _tg_load()
+    tok_in = (token or "").strip()
+    with _tg_lock:
+        current = _tg["token"]
+    if tok_in and tok_in != current:
+        try:
+            me = _tg_api_raw(tok_in, "getMe", None, 12.0)
+        except Exception as e:
+            with _tg_lock:
+                _tg["last_error"] = str(e)
+            out = telegram_status()
+            out["ok"] = False
+            out["error"] = str(e)
+            return out
+        with _tg_lock:
+            _tg_gen += 1
+            _tg["token"] = tok_in
+            _tg["username"] = str((me or {}).get("username") or "")
+            _tg["chat_id"] = 0
+            _tg["offset"] = 0
+            _tg["enabled"] = bool(enabled)
+            _tg["last_error"] = ""
+            _tg_save_locked()
+    else:
+        with _tg_lock:
+            if enabled and not _tg["token"]:
+                out = telegram_status()
+                out["ok"] = False
+                out["error"] = "Telegram bot tokeni bos. @BotFather'dan aldigin tokeni gir."
+                return out
+            _tg_gen += 1
+            _tg["enabled"] = bool(enabled)
+            if enabled:
+                _tg["last_error"] = ""
+            _tg_save_locked()
+    if enabled:
+        _tg_ensure_thread()
+        log("Telegram koprusu etkin (bot @" + (_tg.get("username") or "?") + ").")
+    return telegram_status()
+
+
+def telegram_disconnect() -> dict:
+    global _tg_gen
+    _tg_load()
+    with _tg_lock:
+        _tg_gen += 1
+        _tg["enabled"] = False
+        _tg["token"] = ""
+        _tg["chat_id"] = 0
+        _tg["offset"] = 0
+        _tg["username"] = ""
+        _tg["last_error"] = ""
+        _tg_inbox.clear()
+        _tg_save_locked()
+    return telegram_status()
+
+
+def telegram_poll() -> dict:
+    _tg_load()
+    status = telegram_status()
+    messages = []
+    while True:
+        try:
+            messages.append(_tg_inbox.popleft())
+        except IndexError:
+            break
+    status["messages"] = messages
+    return status
+
+
+def telegram_send(text: str) -> dict:
+    _tg_load()
+    with _tg_lock:
+        token = _tg["token"]
+        chat_id = int(_tg["chat_id"] or 0)
+    if not token or not chat_id:
+        return {"ok": False, "error": "Telegram bagli degil."}
+    try:
+        _tg_send_raw(token, chat_id, text)
+        with _tg_lock:
+            _tg["last_error"] = ""
+        return {"ok": True}
+    except Exception as e:
+        msg = str(e)
+        if token:
+            msg = msg.replace(token, "***")
+        with _tg_lock:
+            _tg["last_error"] = msg[:220]
+        return {"ok": False, "error": msg}
+
+
+def _tg_loop() -> None:
+    while not _tg_stop.is_set():
+        _tg_load()
+        with _tg_lock:
+            token = _tg["token"] if _tg["enabled"] else ""
+            gen = _tg_gen
+            offset = int(_tg["offset"] or 0)
+        if not token:
+            time.sleep(0.2)
+            continue
+        try:
+            updates = _tg_api_raw(token, "getUpdates", {"offset": offset, "timeout": 20, "allowed_updates": ["message"]}, 30.0)
+        except Exception as e:
+            with _tg_lock:
+                if _tg_gen == gen:
+                    msg = str(e)
+                    if token:
+                        msg = msg.replace(token, "***")
+                    if _tg["last_error"] != msg:
+                        _tg["last_error"] = msg[:220]
+                        log("Telegram: " + msg[:180])
+            time.sleep(1.5)
+            continue
+        with _tg_lock:
+            if _tg_gen != gen:
+                continue
+            _tg["last_error"] = ""
+            if not isinstance(updates, list):
+                continue
+            changed = False
+            progressed = False
+            for upd in updates:
+                if not isinstance(upd, dict):
+                    continue
+                try:
+                    uid = int(upd.get("update_id") or 0)
+                except Exception:
+                    uid = 0
+                # Defensive de-duplication: never process an update that was already confirmed/consumed.
+                if uid and uid < int(_tg["offset"] or 0):
+                    continue
+                if uid >= _tg["offset"]:
+                    _tg["offset"] = uid + 1
+                    changed = True
+                    progressed = True
+                msg = upd.get("message") or upd.get("edited_message") or {}
+                chat_obj = msg.get("chat") or {}
+                try:
+                    cid = int(chat_obj.get("id") or 0)
+                except Exception:
+                    cid = 0
+                text = str(msg.get("text") or "").strip()
+                if not cid or not text:
+                    # Even empty/non-text updates advance the offset so they are not re-fetched forever.
+                    if changed:
+                        _tg_save_locked()
+                    continue
+                name = str((msg.get("from") or {}).get("first_name") or "").strip()
+                if not _tg["chat_id"]:
+                    _tg["chat_id"] = cid
+                    changed = True
+                    log("Telegram eslesti (chat %s)." % cid)
+                    try:
+                        _tg_send_raw(token, cid, "Merhaba! Ben bilgisayarindaki yoldasin. Artik buradan yazabilirsin; mesajlarin oradaki yoldasina iletilir.")
+                    except Exception as e:
+                        log("Telegram karsilama gonderilemedi: " + str(e)[:120])
+                if cid != _tg["chat_id"]:
+                    continue
+                if text == "/start":
+                    try:
+                        _tg_send_raw(token, cid, "Baglanti hazir. Buradan yazabilirsin.")
+                    except Exception:
+                        pass
+                    continue
+                _tg_inbox.append({"id": uid, "text": text[:1000], "from": name, "ts": time.time()})
+            if changed:
+                _tg_save_locked()
+        if not updates or not progressed:
+            time.sleep(0.05)
+
+
 # ---------------------------------------------------------------------- HTTP
 
 class Handler(BaseHTTPRequestHandler):
@@ -661,12 +1212,14 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         route = parsed.path.rstrip("/") or "/"
         if route == "/health":
+            wake_ok, wake_err = wake_available()
             return self._send_json({
                 "ok": True, "version": VERSION,
                 "vosk": find_vosk_model() is not None,
                 "ocr": _get_ocr_engine() is not None if os.name == "nt" else False,
                 "data_file": str(companion_data_path()),
                 "asr_model": _vosk_error,
+                "wake": wake_ok, "wake_error": "" if wake_ok else wake_err,
             })
         if route == "/desktop":
             try:
@@ -675,6 +1228,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": str(e)}, 500)
         if route == "/companion-data":
             return self._send_json(companion_data_public(read_companion_data()))
+        if route == "/wake/status":
+            return self._send_json(wake_status())
+        if route == "/wake/poll":
+            return self._send_json(wake_pop_events())
+        if route == "/telegram/status":
+            return self._send_json(telegram_status())
+        if route == "/telegram/poll":
+            return self._send_json(telegram_poll())
         return self._send_json({"ok": False, "error": "bilinmeyen yol: " + route}, 404)
 
     def do_POST(self):
@@ -717,6 +1278,19 @@ class Handler(BaseHTTPRequestHandler):
                 op = self._read_json()
                 data = update_companion_data(op)
                 return self._send_json(companion_data_public(data))
+            if route == "/wake/config":
+                req = self._read_json()
+                return self._send_json(wake_configure(bool(req.get("enabled", False)), req.get("phrases")))
+            if route == "/telegram/config":
+                req = self._read_json()
+                token = req.get("token")
+                return self._send_json(telegram_configure(str(token).strip() if token else None, bool(req.get("enabled", True))))
+            if route == "/telegram/disconnect":
+                self._read_body(limit=1024 * 1024)
+                return self._send_json(telegram_disconnect())
+            if route == "/telegram/send":
+                req = self._read_json()
+                return self._send_json(telegram_send(str(req.get("text") or "")))
         except Exception as e:
             log("POST %s hata: %r" % (route, e))
             return self._send_json({"ok": False, "error": str(e)}, 500)
@@ -745,6 +1319,9 @@ def main():
     if args.warm_asr:
         _get_vosk_model()
     _load_weather_cache()
+    _tg_load()
+    if _tg.get("enabled") and _tg.get("token"):
+        _tg_ensure_thread()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("Yoldas yardimcisi hazir: http://%s:%d (surum %s)" % (args.host, args.port, VERSION))

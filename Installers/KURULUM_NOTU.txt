@@ -1,0 +1,18 @@
+Yoldaş Companion 1.5.0
+=======================
+
+Bu kurulum Yoldaş'ı bu bilgisayara yalnızca sana kurar (yönetici izni istemez):
+  %LOCALAPPDATA%\Programs\Yoldas Companion
+
+Kurulumdan sonra:
+  * Masaüstü ve Başlangıç menüsündeki "Yoldaş Companion" kısayolu uygulamayı açar.
+  * Kısayollar: F6 bas-konuş, F7 panel, F9 ses testi, F10 şimdi konuş, F11 ekranı anlat.
+  * Telegram, güncelleme denetimi, yedekler ve uygulama içi "Açılışta başlat" F7 panelinin "Bağlantı" sekmesindedir.
+  * Günlük, hafıza, ayarlar ve Telegram bot tokeni yalnızca bu bilgisayarda
+    %USERPROFILE%\AppData\LocalLow\Shinymoon\MateEngineX klasöründe tutulur.
+  * Yeni bir YoldasKurulum.exe çalıştırmak mevcut kurulumun üzerine güncelleme yapar; verilerin silinmez.
+
+Notlar:
+  * Emel/Ahmet sesleri ve hava durumu için internet gerekir.
+  * İlk açılışta yerel dil modeli yüklenirken birkaç saniye sürebilir.
+  * Kaynak kod: https://github.com/caneraktandmr-dot/Mate-Engine

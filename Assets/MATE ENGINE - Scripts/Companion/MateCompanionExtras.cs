@@ -39,7 +39,7 @@ public partial class MateCompanionExtras : MonoBehaviour
     [Serializable]
     public class SaveData
     {
-        public int version = 3;
+        public int version = 4;
         public List<string> memories = new List<string>();
         public List<DiaryEntry> diary = new List<DiaryEntry>();
         public string persona = "";
@@ -54,6 +54,21 @@ public partial class MateCompanionExtras : MonoBehaviour
         public bool bargeInEnabled = true;
         public List<ReminderItem> reminders = new List<ReminderItem>();
         public int pendingLearn = 0;
+        // New in v4: streaming voice, face/lip-sync, wake word, persona presets, quiet hours, phone forwarding.
+        public bool streamingTtsEnabled = true;
+        public bool faceEnabled = true;
+        public bool wakeWordEnabled = false;
+        public string wakePhrase = "yuki";
+        public string personaPreset = "default";
+        public bool quietHoursEnabled = false;
+        public string quietStart = "23:00";
+        public string quietEnd = "08:00";
+        public bool forwardProactiveToPhone = true;
+        // Persisted voice choices so persona presets keep their voice across restarts.
+        public string ttsEngine = "emel";
+        public string emelVoice = "tr-TR-EmelNeural";
+        public string ttsVoice = "alba";
+        public bool speakReplies = true;
     }
 
     [Header("Panel")]
@@ -167,7 +182,6 @@ Günlük:
     float strollFindAt;
 
     AudioSource audioSource;
-    Coroutine speechRoutine;
     System.Diagnostics.Process ttsProcess;
     float ttsRetryAt;
 
@@ -238,7 +252,7 @@ Günlük:
             }
         }
 
-        if (mate != null) WatchChat();
+        if (mate != null) { WatchChat(); EnsureChatHooks(); }
 
         if (stroller == null && Time.realtimeSinceStartup >= strollFindAt)
         {
@@ -251,11 +265,11 @@ Günlük:
             }
         }
 
-        if (mate != null && proactiveEnabled && !proactiveBusy && speechRoutine == null && !screenBusy && !screenAwaitingReply && !memoryBusy && Time.realtimeSinceStartup >= nextProactiveAt && !IsChatBusy())
+        if (mate != null && proactiveEnabled && !proactiveBusy && speechWorker == null && !screenBusy && !screenAwaitingReply && !memoryBusy && Time.realtimeSinceStartup >= nextProactiveAt && !IsChatBusy())
         {
             bool audioBusy = audioSource != null && audioSource.isPlaying;
             float idleSeconds = Mathf.Max(1, data.proactiveMinutes) * 60f;
-            if (!audioBusy && Time.realtimeSinceStartup - lastActivityAt >= idleSeconds)
+            if (!audioBusy && !IsQuietNow() && Time.realtimeSinceStartup - lastActivityAt >= idleSeconds)
             {
                 nextProactiveAt = Time.realtimeSinceStartup + 60f;
                 proactiveBusy = true;
@@ -272,6 +286,9 @@ Günlük:
         UpdateDesktopInfo();
         UpdateReminders();
         UpdateVoice(); // microphone push-to-talk + barge-in (MateCompanionVoice.cs)
+        UpdateWake(); // hands-free wake word events from the helper (MateCompanionVoice.cs)
+        UpdateTelegram(); // optional phone bridge polling (MateCompanionConnect.cs)
+        UpdateFace(); // lip-sync + expressions while speaking (MateCompanionFace.cs)
 
         if (Input.GetKeyDown(panelKey))
         {
@@ -360,8 +377,15 @@ Günlük:
         if (chat.Count == seenChatCount) return;
 
         bool anyReply = false;
+        string newestUserText = "";
         for (int i = seenChatCount; i < chat.Count; i++)
         {
+            if (chat[i].role == mate.playerName)
+            {
+                string said = chat[i].content ?? "";
+                if (said != ProactivePrompt && said.Trim().Length > 0) newestUserText = said;
+                continue;
+            }
             if (chat[i].role != mate.AIName) continue;
 
             string userText = "";
@@ -374,6 +398,8 @@ Günlük:
             string note = "";
             bool proactive = userText == ProactivePrompt;
             if (proactive) { userText = ""; note = "Kendiliginden"; }
+            bool replyForPhone = pendingTelegramReply;
+            if (pendingTelegramReply) pendingTelegramReply = false;
 
             string raw = chat[i].content ?? "";
             string cleaned = CleanReply(raw);
@@ -396,10 +422,15 @@ Günlük:
             if (!proactive && userText != null && userText.Trim().Length > 0) data.pendingLearn++;
             Debug.Log("[Mate Companion] Sohbet yaniti yakalandi (" + cleaned.Length + " karakter), gunluge yazildi ve seslendiriliyor." + (cleaned != raw ? " [yanit temizlendi]" : ""));
 
-            Speak(cleaned);
+            // Streaming replies already queued/spoke their finished sentences while the model was generating;
+            // this only queues what is left (or speaks everything for non-streaming replies).
+            FinalizeStreamingSpeech(cleaned);
+            if (!string.IsNullOrEmpty(cleaned) && ((proactive && data.forwardProactiveToPhone) || replyForPhone))
+                StartCoroutine(SendTelegramRoutine(cleaned));
             anyReply = true;
         }
 
+        if (!string.IsNullOrEmpty(newestUserText)) lastUserTextForPrompt = newestUserText;
         seenChatCount = chat.Count;
         lastActivityAt = Time.realtimeSinceStartup;
         if (anyReply)
@@ -427,11 +458,11 @@ Günlük:
         if (persona.Length == 0) persona = DefaultPersona;
         sb.Append("\n\n").Append(PersonaHeader).Append('\n').Append(persona);
 
-        int memCount = Mathf.Min(data.memories.Count, maxMemoriesInPrompt);
-        if (memCount > 0)
+        var chosenMemories = SelectMemoriesForPrompt();
+        if (chosenMemories.Count > 0)
         {
             sb.Append("\n\n").Append(MemoryHeader).Append('\n');
-            for (int i = 0; i < memCount; i++) sb.Append("- ").Append(Regex.Replace(data.memories[i] ?? "", @"^[-–—•]\s*", "")).Append('\n');
+            foreach (var m in chosenMemories) sb.Append("- ").Append(Regex.Replace(m ?? "", @"^[-–—•]\s*", "")).Append('\n');
         }
 
         if (!string.IsNullOrEmpty(desktopContext))
@@ -497,6 +528,9 @@ Günlük:
     bool SendMessageToChat(string text)
     {
         if (mate == null || string.IsNullOrWhiteSpace(text)) return false;
+        // Tailor the memory block to what the user just said before the LLM formats its prompt.
+        lastUserTextForPrompt = text;
+        ApplyMemoryToPrompt();
         CacheChatBotReflection();
         if (chatBot != null && chatBotAddBubbleMethod != null)
         {
@@ -535,6 +569,8 @@ Günlük:
                         if (chatBotLayoutDirtyField != null) chatBotLayoutDirtyField.SetValue(chatBot, true);
                     }
                     catch { /* a bubble refresh must never break the reply */ }
+                    try { OnChatPartial(partial); }
+                    catch (Exception e) { Debug.LogWarning("[Mate Companion] Akis seslendirme hatasi: " + e.Message); }
                 };
                 EmptyCallback onDone = () =>
                 {
@@ -803,6 +839,8 @@ Günlük:
         });
         if (data.diary.Count > 300) data.diary.RemoveRange(300, data.diary.Count - 300);
         Save();
+        if (data.forwardProactiveToPhone && !string.IsNullOrWhiteSpace(text))
+            StartCoroutine(SendTelegramRoutine("Hatırlatma: " + text));
         if (speakReplies && !string.IsNullOrWhiteSpace(text))
         {
             StopSpeaking();
@@ -839,170 +877,6 @@ Günlük:
     }
 
     // ---------- text to speech (Emel via edge-tts, pocket-tts fallback) ----------
-
-    void Speak(string text)
-    {
-        if (!speakReplies || string.IsNullOrWhiteSpace(text)) return;
-        StopSpeaking();
-        StartSpeaking(CleanForSpeech(text));
-    }
-
-    void TestVoice()
-    {
-        StopSpeaking();
-        StartSpeaking(CleanForSpeech("Merhaba! Ben senin yoldaşınım. Sesimi böyle duyacaksın."));
-    }
-
-    void StartSpeaking(string clean)
-    {
-        if (string.IsNullOrWhiteSpace(clean)) return;
-        if (string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase))
-            speechRoutine = StartCoroutine(SpeakEmelRoutine(clean));
-        else
-            speechRoutine = StartCoroutine(SpeakPocketRoutine(clean));
-    }
-
-    IEnumerator SpeakEmelRoutine(string text)
-    {
-        string python = ResolvePython();
-        if (python == null)
-        {
-            Debug.LogWarning("[Mate Companion] edge-tts icin python bulunamadi, pocket-tts'e geciliyor.");
-            speechRoutine = StartCoroutine(SpeakPocketRoutine(text));
-            yield break;
-        }
-
-        string dir = Path.Combine(Application.temporaryCachePath, "mate_emel");
-        string textPath = Path.Combine(dir, "text.txt");
-        string mediaPath = Path.Combine(dir, "voice.mp3");
-        try
-        {
-            Directory.CreateDirectory(dir);
-            if (File.Exists(mediaPath)) File.Delete(mediaPath);
-            File.WriteAllText(textPath, text, Encoding.UTF8);
-        }
-        catch (Exception e)
-        {
-            Debug.LogWarning("[Mate Companion] Emel gecici dosyalari yazilamadi: " + e.Message);
-            speechRoutine = null;
-            yield break;
-        }
-
-        System.Diagnostics.Process edgeProcess = null;
-        try
-        {
-            string voice = string.IsNullOrEmpty(emelVoice) ? "tr-TR-EmelNeural" : emelVoice;
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = python,
-                Arguments = "-m edge_tts --voice " + voice + " --file \"" + textPath + "\" --write-media \"" + mediaPath + "\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = dir
-            };
-            edgeProcess = System.Diagnostics.Process.Start(psi);
-        }
-        catch (Exception e)
-        {
-            Debug.LogWarning("[Mate Companion] Emel sesi baslatilamadi: " + e.Message);
-        }
-
-        if (edgeProcess == null)
-        {
-            speechRoutine = StartCoroutine(SpeakPocketRoutine(text));
-            yield break;
-        }
-
-        float deadline = Time.realtimeSinceStartup + 45f;
-        while (Time.realtimeSinceStartup < deadline)
-        {
-            bool exited = false;
-            try { exited = edgeProcess.HasExited; } catch { exited = true; }
-            if (exited) break;
-            yield return null;
-        }
-
-        bool ok = false;
-        try
-        {
-            if (!edgeProcess.HasExited) edgeProcess.Kill();
-            else ok = edgeProcess.ExitCode == 0;
-        }
-        catch { /* process may already be gone */ }
-        try { edgeProcess.Dispose(); } catch { }
-
-        if (!ok || !File.Exists(mediaPath) || new FileInfo(mediaPath).Length == 0)
-        {
-            Debug.LogWarning("[Mate Companion] Emel sesi uretilemedi, pocket-tts deneniyor.");
-            speechRoutine = StartCoroutine(SpeakPocketRoutine(text));
-            yield break;
-        }
-
-        yield return PlayClipFileRoutine(mediaPath, AudioType.MPEG, "Emel");
-        speechRoutine = null;
-    }
-
-    IEnumerator SpeakPocketRoutine(string text)
-    {
-        EnsureTtsServer();
-
-        string url = (ttsServerUrl ?? "http://127.0.0.1:8791").TrimEnd('/') + "/tts";
-        string body = "text=" + Uri.EscapeDataString(text) + "&voice=" + Uri.EscapeDataString(ttsVoice ?? "");
-
-        string path = Path.Combine(Application.temporaryCachePath, "mate_tts.wav");
-        using (var request = new UnityWebRequest(url, "POST"))
-        {
-            request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
-            request.downloadHandler = new DownloadHandlerBuffer();
-            request.SetRequestHeader("Content-Type", "application/x-www-form-urlencoded");
-            request.timeout = 90;
-
-            yield return request.SendWebRequest();
-
-            if (request.result != UnityWebRequest.Result.Success)
-            {
-                Debug.LogWarning("[Mate Companion] pocket-tts istegi basarisiz: " + request.error);
-                speechRoutine = null;
-                yield break;
-            }
-
-            try { File.WriteAllBytes(path, request.downloadHandler.data); }
-            catch (Exception e)
-            {
-                Debug.LogWarning("[Mate Companion] Ses dosyasi yazilamadi: " + e.Message);
-                speechRoutine = null;
-                yield break;
-            }
-        }
-
-        yield return PlayClipFileRoutine(path, AudioType.WAV, "pocket-tts");
-        speechRoutine = null;
-    }
-
-    IEnumerator PlayClipFileRoutine(string path, AudioType type, string label)
-    {
-        using (var clipRequest = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, type))
-        {
-            yield return clipRequest.SendWebRequest();
-            if (clipRequest.result != UnityWebRequest.Result.Success)
-            {
-                Debug.LogWarning("[Mate Companion] " + label + " sesi yuklenemedi: " + clipRequest.error);
-                yield break;
-            }
-
-            var handler = clipRequest.downloadHandler as DownloadHandlerAudioClip;
-            AudioClip clip = handler != null ? handler.audioClip : null;
-            if (clip == null)
-            {
-                Debug.LogWarning("[Mate Companion] " + label + " sesi bos dondu.");
-                yield break;
-            }
-
-            audioSource.volume = Mathf.Clamp01(volume);
-            audioSource.PlayOneShot(clip);
-            Debug.Log("[Mate Companion] Ses oynatiliyor (" + label + "): " + clip.length.ToString("0.0") + " sn");
-        }
-    }
 
     string ResolvePython()
     {
@@ -1086,20 +960,6 @@ Günlük:
             catch { /* ignore bad path */ }
         }
         return null;
-    }
-
-    void StopSpeaking()
-    {
-        if (speechRoutine != null)
-        {
-            StopCoroutine(speechRoutine);
-            speechRoutine = null;
-        }
-        if (audioSource != null)
-        {
-            audioSource.Stop();
-            audioSource.clip = null;
-        }
     }
 
     static string Shorten(string text, int max)
@@ -1291,7 +1151,39 @@ Günlük:
                 data.bargeInEnabled = version >= 2 ? parsed.bargeInEnabled : true;
                 data.reminders = parsed.reminders ?? new List<ReminderItem>();
                 data.pendingLearn = version >= 3 ? parsed.pendingLearn : 0;
-                data.version = 3;
+                if (version >= 4)
+                {
+                    data.streamingTtsEnabled = parsed.streamingTtsEnabled;
+                    data.faceEnabled = parsed.faceEnabled;
+                    data.wakeWordEnabled = parsed.wakeWordEnabled;
+                    data.wakePhrase = string.IsNullOrWhiteSpace(parsed.wakePhrase) ? "yuki" : parsed.wakePhrase.Trim();
+                    data.personaPreset = string.IsNullOrWhiteSpace(parsed.personaPreset) ? "default" : parsed.personaPreset.Trim();
+                    data.quietHoursEnabled = parsed.quietHoursEnabled;
+                    data.quietStart = string.IsNullOrWhiteSpace(parsed.quietStart) ? "23:00" : parsed.quietStart.Trim();
+                    data.quietEnd = string.IsNullOrWhiteSpace(parsed.quietEnd) ? "08:00" : parsed.quietEnd.Trim();
+                    data.forwardProactiveToPhone = parsed.forwardProactiveToPhone;
+                    data.ttsEngine = string.IsNullOrWhiteSpace(parsed.ttsEngine) ? "emel" : parsed.ttsEngine.Trim();
+                    data.emelVoice = string.IsNullOrWhiteSpace(parsed.emelVoice) ? "tr-TR-EmelNeural" : parsed.emelVoice.Trim();
+                    data.ttsVoice = string.IsNullOrWhiteSpace(parsed.ttsVoice) ? "alba" : parsed.ttsVoice.Trim();
+                    data.speakReplies = parsed.speakReplies;
+                    if (!string.IsNullOrWhiteSpace(parsed.emelVoice)) emelVoice = parsed.emelVoice.Trim();
+                    if (!string.IsNullOrWhiteSpace(parsed.ttsEngine)) ttsEngine = parsed.ttsEngine.Trim();
+                    if (!string.IsNullOrWhiteSpace(parsed.ttsVoice)) ttsVoice = parsed.ttsVoice.Trim();
+                    speakReplies = parsed.speakReplies;
+                }
+                else
+                {
+                    data.streamingTtsEnabled = true;
+                    data.faceEnabled = true;
+                    data.wakeWordEnabled = false;
+                    data.wakePhrase = "yuki";
+                    data.personaPreset = "default";
+                    data.quietHoursEnabled = false;
+                    data.quietStart = "23:00";
+                    data.quietEnd = "08:00";
+                    data.forwardProactiveToPhone = true;
+                }
+                data.version = 4;
             }
         }
         catch (Exception e)
@@ -1307,7 +1199,11 @@ Günlük:
         {
             string path = StoragePath;
             Directory.CreateDirectory(Path.GetDirectoryName(path));
-            data.version = 3;
+            data.version = 4;
+            data.ttsEngine = ttsEngine;
+            data.emelVoice = emelVoice;
+            data.ttsVoice = ttsVoice;
+            data.speakReplies = speakReplies;
             string json = JsonUtility.ToJson(data, true);
             string temp = path + ".tmp";
             File.WriteAllText(temp, json, Encoding.UTF8);
@@ -1320,197 +1216,4 @@ Günlük:
         }
     }
 
-    // ---------- panel ----------
-
-    void OnGUI()
-    {
-        if (!showPanel) return;
-        float scale = Mathf.Clamp(Screen.height / 1000f, 0.85f, 1.6f);
-        GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(scale, scale, 1f));
-        windowRect = GUI.Window(74821, windowRect, DrawWindow, "Yoldas Paneli (F7)");
-    }
-
-    void DrawWindow(int id)
-    {
-        GUILayout.Space(4);
-        scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(440));
-
-        GUILayout.Label("== Karakter (kisilik) ==");
-        personaDraft = GUILayout.TextField(personaDraft ?? "", GUILayout.MinHeight(28));
-        if (GUILayout.Button("Karakteri kaydet"))
-        {
-            data.persona = (personaDraft ?? "").Trim();
-            ApplyMemoryToPrompt();
-            Save();
-        }
-
-        GUILayout.Space(6);
-        GUILayout.Label("== Hafiza notlari ==");
-        memoryDraft = GUILayout.TextField(memoryDraft ?? "", GUILayout.MinHeight(28));
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Hafizaya ekle"))
-        {
-            string value = Regex.Replace((memoryDraft ?? "").Trim(), @"^[-–—•]\s*", "").Trim();
-            if (value.Length > 0)
-            {
-                data.memories.Add(value);
-                memoryDraft = "";
-                ApplyMemoryToPrompt();
-                Save();
-            }
-        }
-        if (GUILayout.Button("Sohbete yeniden uygula")) ApplyMemoryToPrompt();
-        GUILayout.EndHorizontal();
-
-        data.autoLearnEnabled = GUILayout.Toggle(data.autoLearnEnabled, " Gunlukten otomatik ogren (bosluk birakirsak kendiliginden calisir)");
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Animsat (gunlukten ogren)", GUILayout.Width(210))) StartLearningNow();
-        GUILayout.Label(string.IsNullOrEmpty(memoryStatus) ? "Son ogrenme: henuz yok." : memoryStatus);
-        GUILayout.EndHorizontal();
-
-        for (int i = data.memories.Count - 1; i >= 0; i--)
-        {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("- " + Shorten(data.memories[i], 95));
-            if (GUILayout.Button("Sil", GUILayout.Width(46)))
-            {
-                data.memories.RemoveAt(i);
-                ApplyMemoryToPrompt();
-                Save();
-            }
-            GUILayout.EndHorizontal();
-        }
-
-        GUILayout.Space(8);
-        GUILayout.Label("== Gunluk ==");
-        noteDraft = GUILayout.TextField(noteDraft ?? "", GUILayout.MinHeight(28));
-        if (GUILayout.Button("Gunluge kaydet"))
-        {
-            string value = (noteDraft ?? "").Trim();
-            if (value.Length > 0)
-            {
-                data.diary.Insert(0, new DiaryEntry
-                {
-                    time = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
-                    user = "",
-                    mate = "",
-                    note = value
-                });
-                data.pendingLearn++;
-                noteDraft = "";
-                Save();
-            }
-        }
-
-        foreach (var entry in data.diary)
-        {
-            GUILayout.BeginVertical("box");
-            GUILayout.Label(entry.time);
-            if (!string.IsNullOrEmpty(entry.user)) GUILayout.Label("Sen: " + Shorten(entry.user, 180));
-            if (!string.IsNullOrEmpty(entry.mate)) GUILayout.Label("Yoldas: " + Shorten(entry.mate, 180));
-            if (!string.IsNullOrEmpty(entry.note)) GUILayout.Label(Shorten(entry.note, 160));
-            GUILayout.EndVertical();
-        }
-
-        GUILayout.EndScrollView();
-        GUILayout.Space(4);
-
-        speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir");
-        GUILayout.BeginHorizontal();
-        proactiveEnabled = GUILayout.Toggle(proactiveEnabled, " Kendiliginden konus:", GUILayout.Width(180));
-        proactiveDraft = GUILayout.TextField(proactiveDraft ?? "", GUILayout.Width(40));
-        GUILayout.Label("dk sessizlikte");
-        GUILayout.EndHorizontal();
-        int parsedMinutes;
-        int newMinutes = int.TryParse((proactiveDraft ?? "").Trim(), out parsedMinutes) ? Mathf.Clamp(parsedMinutes, 1, 240) : data.proactiveMinutes;
-        if (newMinutes != data.proactiveMinutes || proactiveEnabled != data.proactiveEnabled)
-        {
-            data.proactiveMinutes = newMinutes;
-            data.proactiveEnabled = proactiveEnabled;
-            lastActivityAt = Time.realtimeSinceStartup;
-            Save();
-        }
-
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Simdi konus (F10)", GUILayout.Width(135))) SpeakNow();
-        bool strollOn = stroller != null ? stroller.EnableLocomotion : data.strollEnabled;
-        if (GUILayout.Button(strollOn ? "Gezinti: acik" : "Gezinti: kapali", GUILayout.Width(115)))
-        {
-            data.strollOverride = true;
-            data.strollEnabled = !strollOn;
-            ApplyStroll();
-            Save();
-        }
-        GUILayout.Label("Mola sn:", GUILayout.Width(54));
-        strollDraft = GUILayout.TextField(strollDraft ?? "", GUILayout.Width(38));
-        GUILayout.EndHorizontal();
-        float parsedPause;
-        if (float.TryParse((strollDraft ?? "").Trim(), out parsedPause))
-        {
-            float newPause = Mathf.Clamp(parsedPause, 1f, 60f);
-            if (Mathf.Abs(newPause - data.strollPauseSeconds) > 0.01f)
-            {
-                data.strollPauseSeconds = newPause;
-                if (data.strollOverride) ApplyStroll();
-                Save();
-            }
-        }
-
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Simdi yuru", GUILayout.Width(120))) TriggerStrollNow();
-        if (GUILayout.Button("Ekrani anlat (F11)", GUILayout.Width(150))) AskAboutScreen();
-        data.bargeInEnabled = GUILayout.Toggle(data.bargeInEnabled, " Konusunca sus");
-        GUILayout.EndHorizontal();
-        GUILayout.Label("Mikrofon: F6 basili tut, konus, birak. " + voiceStatus);
-        GUILayout.Label(screenStatus + (helperReady ? " | Yardimci hazir." : (helperStarting ? " | Yardimci baslatiliyor..." : " | Yardimci yok.")));
-
-        GUILayout.BeginHorizontal();
-        reminderTextDraft = GUILayout.TextField(reminderTextDraft ?? "", GUILayout.ExpandWidth(true));
-        GUILayout.Label("dk:", GUILayout.Width(24));
-        reminderMinutesDraft = GUILayout.TextField(reminderMinutesDraft ?? "", GUILayout.Width(36));
-        if (GUILayout.Button("Hatirlat", GUILayout.Width(80))) AddReminderFromPanel();
-        GUILayout.EndHorizontal();
-        if (data.reminders != null && data.reminders.Count > 0)
-        {
-            GUILayout.Label("Hatirlaticilar: " + ReminderSummary());
-        }
-        if (!string.IsNullOrEmpty(desktopLine)) GUILayout.Label(Shorten(desktopLine, 180));
-
-        GUILayout.Space(2);
-        bool emelOn = string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase);
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button(emelOn ? "Motor: Emel (Turkce)" : "Motor: pocket-tts (yerel)", GUILayout.Width(160)))
-        {
-            ttsEngine = emelOn ? "pocket" : "emel";
-            emelOn = !emelOn;
-        }
-        GUILayout.Label(emelOn ? "Ses:" : "pocket sesi:", GUILayout.Width(66));
-        if (emelOn) emelVoice = GUILayout.TextField(emelVoice ?? "", GUILayout.ExpandWidth(true));
-        else ttsVoice = GUILayout.TextField(ttsVoice ?? "", GUILayout.ExpandWidth(true));
-        GUILayout.EndHorizontal();
-        GUILayout.Label(emelOn ? "Emel: Microsoft Turkce sesi (edge-tts, internet gerekir)." : "pocket-tts yereldir; sunucu adresi: " + ttsServerUrl);
-
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Ses testi (F9)", GUILayout.Width(105))) TestVoice();
-        if (GUILayout.Button("Sesi durdur", GUILayout.Width(90))) StopSpeaking();
-        if (GUILayout.Button("Paneli kapat", GUILayout.Width(90))) showPanel = false;
-        autostartOn = GUILayout.Toggle(autostartOn, " Acilista baslat");
-        if (GUILayout.Button("Uygula", GUILayout.Width(58))) SetAutostart(!IsAutostartEnabled());
-        GUILayout.EndHorizontal();
-        GUILayout.Label("Acilis: " + autostartStatus + ". Veriler yalnizca bu bilgisayarda saklanir.");
-        GUI.DragWindow(new Rect(0, 0, 10000, 24));
-    }
-
-    string ReminderSummary()
-    {
-        var parts = new List<string>();
-        for (int i = 0; i < data.reminders.Count && i < 3; i++)
-        {
-            DateTime due;
-            string when = DateTime.TryParseExact(data.reminders[i].due ?? "", "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out due)
-                ? due.ToString("dd.MM HH:mm") : "?";
-            parts.Add(when + " " + Shorten(data.reminders[i].text, 40));
-        }
-        return string.Join(" | ", parts.ToArray());
-    }
 }

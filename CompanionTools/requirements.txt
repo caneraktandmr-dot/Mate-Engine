@@ -6,3 +6,4 @@ pillow
 psutil
 winsdk
 imageio-ffmpeg
+sounddevice

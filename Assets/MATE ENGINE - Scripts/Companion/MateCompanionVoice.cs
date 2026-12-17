@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using LLMUnity;
@@ -301,21 +302,168 @@ public partial class MateCompanionExtras
             }
             Debug.Log("[Mate Companion] Mikrofon tanima: '" + text + "' (" + seconds.ToString("0.0") + " sn ses)");
 
-            // Do not interrupt an ongoing answer generation: sending now would be dropped by the chat UI.
-            if (mate == null || IsChatBusy() || proactiveBusy || memoryBusy || screenBusy)
-            {
-                voiceStatus = "Sohbet mesgul; biraz sonra tekrar dene. Duydugum: " + text;
-                Debug.Log("[Mate Companion] Mikrofon mesaji gonderilemedi, sohbet mesgul: " + text);
-                yield break;
-            }
-            if (!SendMessageToChat(text))
-            {
-                voiceStatus = "Gonderilemedi; sohbet mesgul.";
-                yield break;
-            }
-            voiceStatus = "Sen: " + text;
+            // Direct local commands ("sesi kıs", "5 dakika sonra ... hatırlat", "unut ...") are answered right here;
+            // everything else goes through the normal chat bubbles.
+            ProcessUserTextFromSource(text, "voice");
             lastActivityAt = Time.realtimeSinceStartup;
         }
+    }
+
+    // ---------- hands-free wake word (helper side continuous Vosk listener) ----------
+
+    [Serializable]
+    class WakeEventItem
+    {
+        public string type;
+        public string text;
+    }
+
+    [Serializable]
+    class WakeReply
+    {
+        public bool ok;
+        public bool available;
+        public bool enabled;
+        public string error;
+        public List<WakeEventItem> events;
+    }
+
+    [Serializable]
+    class WakeConfigPayload
+    {
+        public bool enabled;
+        public string[] phrases;
+    }
+
+    bool wakeConfigSent;
+    bool wakeConfigSending;
+    bool wakeCfgEnabled;
+    string wakeCfgPhrase = "";
+    bool wakePollBusy;
+    float nextWakePollAt;
+    string wakeUiStatus = "Uyandırma kapalı.";
+    string wakeLastLogged = "";
+
+    string[] WakePhrasesList()
+    {
+        string raw = (data.wakePhrase ?? "").Trim();
+        if (raw.Length == 0) raw = "yuki";
+        var parts = raw.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+        var list = new List<string>();
+        foreach (var p in parts)
+        {
+            string s = p.Trim();
+            if (s.Length > 0) list.Add(s);
+        }
+        if (list.Count == 0) list.Add("yuki");
+        return list.ToArray();
+    }
+
+    void UpdateWake()
+    {
+        if (!helperReady)
+        {
+            wakeConfigSent = false;
+            wakeConfigSending = false;
+            return;
+        }
+        string phrase = string.Join(",", WakePhrasesList());
+        if (!wakeConfigSending && (!wakeConfigSent || wakeCfgEnabled != data.wakeWordEnabled || wakeCfgPhrase != phrase))
+        {
+            StartCoroutine(SendWakeConfigRoutine(data.wakeWordEnabled, phrase));
+        }
+        if (wakeConfigSent && !wakePollBusy && Time.unscaledTime >= nextWakePollAt)
+        {
+            nextWakePollAt = Time.unscaledTime + 0.45f;
+            StartCoroutine(PollWakeRoutine());
+        }
+    }
+
+    IEnumerator SendWakeConfigRoutine(bool enabled, string phrase)
+    {
+        wakeConfigSending = true;
+        wakeCfgEnabled = enabled;
+        wakeCfgPhrase = phrase;
+        var payload = new WakeConfigPayload { enabled = enabled, phrases = WakePhrasesList() };
+        byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
+        using (var req = new UnityWebRequest(HelperBaseUrl + "wake/config", "POST"))
+        {
+            req.uploadHandler = new UploadHandlerRaw(body);
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            req.timeout = 6;
+            yield return req.SendWebRequest();
+            if (req.result == UnityWebRequest.Result.Success)
+            {
+                WakeReply r = null;
+                try { r = JsonUtility.FromJson<WakeReply>(req.downloadHandler.text); } catch { }
+                if (r != null && r.ok)
+                {
+                    wakeUiStatus = r.enabled ? "Uyandırma açık: '" + data.wakePhrase + "' de, dinler." : "Uyandırma kapalı.";
+                    if (r.enabled) Debug.Log("[Mate Companion] Uyandirma etkinlestirildi: " + data.wakePhrase);
+                    else Debug.Log("[Mate Companion] Uyandirma kapatildi.");
+                }
+                else
+                {
+                    string err = r != null && !string.IsNullOrEmpty(r.error) ? r.error : "bilinmeyen hata";
+                    wakeUiStatus = "Uyandırma başlatılamadı: " + err;
+                    if (wakeLastLogged != wakeUiStatus) { wakeLastLogged = wakeUiStatus; Debug.LogWarning("[Mate Companion] " + wakeUiStatus); }
+                }
+            }
+            else
+            {
+                wakeUiStatus = "Uyandırma yardımcıya ulaşamadı: " + req.error;
+                if (wakeLastLogged != wakeUiStatus) { wakeLastLogged = wakeUiStatus; Debug.LogWarning("[Mate Companion] " + wakeUiStatus); }
+                wakeConfigSent = false;
+                wakeConfigSending = false;
+                yield break;
+            }
+        }
+        wakeConfigSent = true;
+        wakeConfigSending = false;
+    }
+
+    IEnumerator PollWakeRoutine()
+    {
+        wakePollBusy = true;
+        using (var req = UnityWebRequest.Get(HelperBaseUrl + "wake/poll"))
+        {
+            req.timeout = 4;
+            yield return req.SendWebRequest();
+            if (req.result == UnityWebRequest.Result.Success)
+            {
+                WakeReply r = null;
+                try { r = JsonUtility.FromJson<WakeReply>(req.downloadHandler.text); } catch { }
+                if (r != null && r.ok)
+                {
+                    if (!string.IsNullOrEmpty(r.error) && r.enabled && wakeLastLogged != r.error)
+                    {
+                        wakeLastLogged = r.error;
+                        wakeUiStatus = "Uyandırma uyarısı: " + r.error;
+                        Debug.LogWarning("[Mate Companion] " + wakeUiStatus);
+                    }
+                    if (r.events != null)
+                    {
+                        foreach (var ev in r.events)
+                        {
+                            if (ev == null) continue;
+                            if (ev.type == "wake")
+                            {
+                                voiceStatus = "Uyandım, dinliyorum...";
+                                Debug.Log("[Mate Companion] Uyandirma kelimesi algilandi; dinleniyor.");
+                            }
+                            else if (ev.type == "utterance" && !string.IsNullOrWhiteSpace(ev.text))
+                            {
+                                Debug.Log("[Mate Companion] Uyandirma sonrasi komut: " + Shorten(ev.text, 80));
+                                ProcessUserTextFromSource(ev.text, "wake");
+                                lastActivityAt = Time.realtimeSinceStartup;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        wakePollBusy = false;
     }
 
     void UpdateBargeIn()

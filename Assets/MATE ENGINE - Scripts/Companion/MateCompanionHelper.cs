@@ -42,6 +42,8 @@ public partial class MateCompanionExtras
         public bool ocr;
         public string asr_model;
         public string error;
+        public bool wake;
+        public string wake_error;
     }
 
     [Serializable]
@@ -141,12 +143,19 @@ public partial class MateCompanionExtras
             HealthReply existing;
             if (req.result == UnityWebRequest.Result.Success && TryParseHealth(req.downloadHandler.text, out existing))
             {
-                helperReady = true;
-                helperOwnedByUs = false;
                 helperVersion = existing.version ?? "";
-                helperStarting = false;
-                Debug.Log("[Mate Companion] Yardimci zaten calisiyor (surum " + helperVersion + "); yeniden kullaniliyor.");
-                yield break;
+                if (helperVersion == "1.4")
+                {
+                    helperReady = true;
+                    helperOwnedByUs = false;
+                    helperStarting = false;
+                    Debug.Log("[Mate Companion] Yardimci zaten calisiyor (surum " + helperVersion + "); yeniden kullaniliyor.");
+                    yield break;
+                }
+                // An older helper from a previous run is still on this port: leave it alone and start the new
+                // helper on the next port so wake word and Telegram bridge are available.
+                helperPort += 1;
+                Debug.LogWarning("[Mate Companion] Porttaki yardimci eski surum (" + helperVersion + "); yeni yardimci " + helperPort + " portunda baslatilacak.");
             }
         }
 

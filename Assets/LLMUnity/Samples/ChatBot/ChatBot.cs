@@ -34,6 +34,13 @@ namespace LLMUnitySamples
         [Header("LLM")]
         public LLMCharacter llmCharacter;
 
+        // Yoldas companion hooks: stream partial replies to the companion (sentence-by-sentence TTS) and
+        // let it answer direct local commands ("sesi kis", "unut ...", "5 dakika sonra ... hatirlat")
+        // without a round trip to the local LLM. Returning null from interceptSubmit continues normally.
+        [HideInInspector] public System.Action<string> aiPartialHook;
+        public static System.Action<string> preSubmitHook;
+        public static System.Func<string, string> interceptSubmit;
+
         [Header("Input Settings")]
         public string inputPlaceholder = "Message me";
 
@@ -260,6 +267,27 @@ namespace LLMUnitySamples
 
             string message = inputBubble.GetText().Replace("\v", "\n");
 
+            if (preSubmitHook != null)
+            {
+                try { preSubmitHook(message); }
+                catch (System.Exception e) { Debug.LogWarning("[ChatBot] pre-submit hook error: " + e.Message); }
+            }
+            if (interceptSubmit != null)
+            {
+                string directReply = null;
+                try { directReply = interceptSubmit(message); }
+                catch (System.Exception e) { Debug.LogWarning("[ChatBot] intercept error: " + e.Message); }
+                if (directReply != null)
+                {
+                    inputBubble.SetText("");
+                    AddBubble(message, true);
+                    AddBubble(directReply, false);
+                    blockInput = false;
+                    inputBubble.ReActivateInputField();
+                    return;
+                }
+            }
+
             AddBubble(message, true);
             Bubble aiBubble = AddBubble("...", false);
 
@@ -269,7 +297,13 @@ namespace LLMUnitySamples
 
             Task chatTask = llmCharacter.Chat(
                 message,
-                (partial) => { aiBubble.SetText(partial); layoutDirty = true; },
+                (partial) =>
+                {
+                    aiBubble.SetText(partial);
+                    layoutDirty = true;
+                    try { if (aiPartialHook != null) aiPartialHook(partial); }
+                    catch (System.Exception e) { Debug.LogWarning("[ChatBot] partial hook error: " + e.Message); }
+                },
                 () =>
                 {
                     if (avatarAnimator != null) avatarAnimator.SetBool(isTalkingHash, false);
