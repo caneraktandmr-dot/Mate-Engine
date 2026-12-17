@@ -31,10 +31,14 @@ public class MateCompanionExtras : MonoBehaviour
         public string persona = "";
         public bool proactiveEnabled = false;
         public int proactiveMinutes = 15;
+        // Stroll / idle wandering (idea from DesktopCompanion): delegates to AvatarLocomotionController.
+        public bool strollOverride = false;
+        public bool strollEnabled = false;
+        public float strollPauseSeconds = 10f;
     }
 
     [Header("Panel")]
-    public KeyCode panelKey = KeyCode.F8;
+    public KeyCode panelKey = KeyCode.F7;
 
     [Header("Voice (Emel / pocket-tts)")]
     public bool speakReplies = true;
@@ -66,16 +70,21 @@ public class MateCompanionExtras : MonoBehaviour
     int seenChatCount = -1;
     bool showPanel;
     bool loaded;
-    Rect windowRect = new Rect(60, 60, 470, 640);
+    Rect windowRect = new Rect(40, 16, 470, 600);
     Vector2 scroll;
     string memoryDraft = "";
     string noteDraft = "";
     string personaDraft = "";
     string proactiveDraft = "";
+    string strollDraft = "";
     bool proactiveEnabled;
     bool proactiveBusy;
     float lastActivityAt;
     float nextProactiveAt;
+
+    AvatarLocomotionController stroller;
+    bool strollApplied;
+    float strollFindAt;
 
     AudioSource audioSource;
     Coroutine speechRoutine;
@@ -96,6 +105,7 @@ public class MateCompanionExtras : MonoBehaviour
         loaded = true;
         personaDraft = data.persona ?? "";
         proactiveDraft = Mathf.Clamp(data.proactiveMinutes, 1, 240).ToString();
+        strollDraft = Mathf.Clamp(data.strollPauseSeconds, 1f, 60f).ToString("0");
         lastActivityAt = Time.realtimeSinceStartup;
         nextProactiveAt = 0f;
         audioSource = gameObject.AddComponent<AudioSource>();
@@ -108,7 +118,7 @@ public class MateCompanionExtras : MonoBehaviour
     {
         if (mate == null)
         {
-            mate = FindFirstObjectByType<LLMCharacter>();
+            mate = FindCompanionLLM();
             if (mate != null && basePrompt == null)
             {
                 basePrompt = mate.prompt ?? "";
@@ -119,6 +129,17 @@ public class MateCompanionExtras : MonoBehaviour
         }
 
         if (mate != null) WatchChat();
+
+        if (stroller == null && Time.realtimeSinceStartup >= strollFindAt)
+        {
+            strollFindAt = Time.realtimeSinceStartup + 2f;
+            stroller = FindFirstObjectByType<AvatarLocomotionController>();
+            if (stroller != null && !strollApplied)
+            {
+                strollApplied = true;
+                if (data.strollOverride) ApplyStroll();
+            }
+        }
 
         if (mate != null && proactiveEnabled && !proactiveBusy && speechRoutine == null && Time.realtimeSinceStartup >= nextProactiveAt)
         {
@@ -139,6 +160,35 @@ public class MateCompanionExtras : MonoBehaviour
         }
 
         if (Input.GetKeyDown(KeyCode.F9)) TestVoice();
+        if (Input.GetKeyDown(KeyCode.F10)) SpeakNow();
+    }
+
+    LLMCharacter FindCompanionLLM()
+    {
+        var found = FindFirstObjectByType<LLMCharacter>();
+        if (found != null) return found;
+
+        // The chat object can start disabled until its window is opened. Find it anyway.
+        var all = Resources.FindObjectsOfTypeAll<LLMCharacter>();
+        for (int i = 0; i < all.Length; i++)
+        {
+            var candidate = all[i];
+            if (candidate == null) continue;
+            var go = candidate.gameObject;
+            if (!go.scene.IsValid()) continue;
+
+            bool wasActive = go.activeInHierarchy;
+            if (!wasActive)
+            {
+                var chain = new List<GameObject>();
+                for (Transform t = go.transform; t != null; t = t.parent) chain.Add(t.gameObject);
+                for (int k = chain.Count - 1; k >= 0; k--)
+                    if (!chain[k].activeSelf) chain[k].SetActive(true);
+            }
+            Debug.Log("[Mate Companion] LLMCharacter bulundu: " + go.name + ", onceki aktif=" + wasActive + ", simdi aktif=" + go.activeInHierarchy);
+            return candidate;
+        }
+        return null;
     }
 
     void OnApplicationQuit()
@@ -239,6 +289,17 @@ public class MateCompanionExtras : MonoBehaviour
 
     // ---------- proactive speaking ----------
 
+    void SpeakNow()
+    {
+        if (mate == null || proactiveBusy)
+        {
+            Debug.Log("[Mate Companion] Simdi konus: LLM hazir degil veya zaten konusuluyor.");
+            return;
+        }
+        proactiveBusy = true;
+        StartCoroutine(ProactiveRoutine());
+    }
+
     IEnumerator ProactiveRoutine()
     {
         if (mate == null)
@@ -247,6 +308,7 @@ public class MateCompanionExtras : MonoBehaviour
             yield break;
         }
 
+        Debug.Log("[Mate Companion] Kendiliginden konusma baslatildi.");
         var task = mate.Chat(ProactivePrompt, null, null, false);
         while (!task.IsCompleted) yield return null;
 
@@ -261,6 +323,7 @@ public class MateCompanionExtras : MonoBehaviour
         string reply = task.Result;
         lastActivityAt = Time.realtimeSinceStartup;
         proactiveBusy = false;
+        Debug.Log("[Mate Companion] Kendiliginden konusma yaniti alindi: " + (reply != null ? reply.Length : 0) + " karakter.");
 
         if (!string.IsNullOrWhiteSpace(reply))
         {
@@ -275,6 +338,34 @@ public class MateCompanionExtras : MonoBehaviour
             Save();
             Speak(reply);
         }
+    }
+
+    // ---------- idle stroll (idea from DesktopCompanion) ----------
+    // DesktopCompanion's characters walk to a random spot, pause, then walk again.
+    // Mate Engine's AvatarLocomotionController already moves the avatar window the same way,
+    // so we expose it in the companion panel instead of copying any DesktopCompanion code.
+
+    void ApplyStroll()
+    {
+        if (stroller == null) return;
+        stroller.EnableLocomotion = data.strollEnabled;
+        stroller.Randomizer = Mathf.Clamp(data.strollPauseSeconds, 1f, 60f);
+        Debug.Log("[Mate Companion] Gezinti ayarlari uygulandi: acik=" + data.strollEnabled + ", mola=" + data.strollPauseSeconds.ToString("0") + " sn");
+    }
+
+    void TriggerStrollNow()
+    {
+        if (stroller == null)
+        {
+            Debug.Log("[Mate Companion] Gezinti: AvatarLocomotionController bulunamadi.");
+            return;
+        }
+        data.strollOverride = true;
+        data.strollEnabled = true;
+        ApplyStroll();
+        stroller.DebugTriggerWalkNow = true;
+        Debug.Log("[Mate Companion] Gezinti: simdi yuru tetiklendi.");
+        Save();
     }
 
     // ---------- text to speech (Emel via edge-tts, pocket-tts fallback) ----------
@@ -580,6 +671,9 @@ public class MateCompanionExtras : MonoBehaviour
                 data.persona = parsed.persona ?? "";
                 data.proactiveEnabled = parsed.proactiveEnabled;
                 data.proactiveMinutes = parsed.proactiveMinutes > 0 ? parsed.proactiveMinutes : 15;
+                data.strollOverride = parsed.strollOverride;
+                data.strollEnabled = parsed.strollEnabled;
+                data.strollPauseSeconds = parsed.strollPauseSeconds > 0f ? parsed.strollPauseSeconds : 10f;
             }
         }
         catch (Exception e)
@@ -620,7 +714,7 @@ public class MateCompanionExtras : MonoBehaviour
     void DrawWindow(int id)
     {
         GUILayout.Space(4);
-        scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(450));
+        scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(300));
 
         GUILayout.Label("== Karakter (kisilik) ==");
         personaDraft = GUILayout.TextField(personaDraft ?? "", GUILayout.MinHeight(28));
@@ -697,8 +791,8 @@ public class MateCompanionExtras : MonoBehaviour
 
         speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir");
         GUILayout.BeginHorizontal();
-        proactiveEnabled = GUILayout.Toggle(proactiveEnabled, " Kendiliginden konus:", GUILayout.Width(190));
-        proactiveDraft = GUILayout.TextField(proactiveDraft ?? "", GUILayout.Width(44));
+        proactiveEnabled = GUILayout.Toggle(proactiveEnabled, " Kendiliginden konus:", GUILayout.Width(180));
+        proactiveDraft = GUILayout.TextField(proactiveDraft ?? "", GUILayout.Width(40));
         GUILayout.Label("dk sessizlikte");
         GUILayout.EndHorizontal();
         int parsedMinutes;
@@ -710,6 +804,33 @@ public class MateCompanionExtras : MonoBehaviour
             lastActivityAt = Time.realtimeSinceStartup;
             Save();
         }
+
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Simdi konus", GUILayout.Width(120))) SpeakNow();
+        bool strollOn = stroller != null ? stroller.EnableLocomotion : data.strollEnabled;
+        if (GUILayout.Button(strollOn ? "Gezinti: acik" : "Gezinti: kapali", GUILayout.Width(125)))
+        {
+            data.strollOverride = true;
+            data.strollEnabled = !strollOn;
+            ApplyStroll();
+            Save();
+        }
+        GUILayout.Label("Mola sn:", GUILayout.Width(54));
+        strollDraft = GUILayout.TextField(strollDraft ?? "", GUILayout.Width(38));
+        GUILayout.EndHorizontal();
+        float parsedPause;
+        if (float.TryParse((strollDraft ?? "").Trim(), out parsedPause))
+        {
+            float newPause = Mathf.Clamp(parsedPause, 1f, 60f);
+            if (Mathf.Abs(newPause - data.strollPauseSeconds) > 0.01f)
+            {
+                data.strollPauseSeconds = newPause;
+                if (data.strollOverride) ApplyStroll();
+                Save();
+            }
+        }
+        if (GUILayout.Button("Simdi yuru (gezintiyi hemen dene)")) TriggerStrollNow();
+
         bool emelOn = string.Equals(ttsEngine, "emel", StringComparison.OrdinalIgnoreCase);
         GUILayout.BeginHorizontal();
         if (GUILayout.Button(emelOn ? "Motor: Emel (Turkce)" : "Motor: pocket-tts (yerel)"))
@@ -727,7 +848,7 @@ public class MateCompanionExtras : MonoBehaviour
         if (GUILayout.Button("Sesi durdur")) StopSpeaking();
         if (GUILayout.Button("Paneli kapat")) showPanel = false;
         GUILayout.EndHorizontal();
-        GUILayout.Label("F8: paneli ac/kapat. F9: ses testi. Veriler yalnizca bu bilgisayarda saklanir.");
+        GUILayout.Label("F7: panel. F9: ses testi. F10: simdi konus. Veriler yalnizca bu bilgisayarda saklanir.");
         GUI.DragWindow(new Rect(0, 0, 10000, 24));
     }
 
