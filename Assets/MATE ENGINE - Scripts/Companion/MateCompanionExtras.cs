@@ -1,10 +1,11 @@
-using System;
+﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using LLMUnity;
 using UnityEngine;
+using UnityEngine.Networking;
 
 /// <summary>
 /// Adds a local diary, persistent memory notes and spoken replies to Mate Engine.
@@ -32,10 +33,13 @@ public class MateCompanionExtras : MonoBehaviour
     [Header("Panel")]
     public KeyCode panelKey = KeyCode.F8;
 
-    [Header("Voice (Windows SAPI)")]
+    [Header("Voice (pocket-tts)")]
     public bool speakReplies = true;
     [Range(0f, 1f)] public float volume = 1f;
-    [Range(-10, 10)] public int rate = 0;
+    public string ttsServerUrl = "http://127.0.0.1:8791";
+    public string ttsVoice = "alba";
+    // Optional: full path to pocket-tts.exe. When empty it is searched next to the game and in AppData.
+    public string ttsExecutable = "";
 
     [Header("Memory")]
     public int maxDiaryLinesInPrompt = 10;
@@ -56,8 +60,10 @@ public class MateCompanionExtras : MonoBehaviour
     string memoryDraft = "";
     string noteDraft = "";
 
-    static object sapiVoice;
-    static Type sapiType;
+    AudioSource audioSource;
+    Coroutine speechRoutine;
+    System.Diagnostics.Process ttsProcess;
+    float ttsRetryAt;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Bootstrap()
@@ -71,6 +77,9 @@ public class MateCompanionExtras : MonoBehaviour
     {
         Load();
         loaded = true;
+        audioSource = gameObject.AddComponent<AudioSource>();
+        audioSource.playOnAwake = false;
+        audioSource.volume = Mathf.Clamp01(volume);
         Debug.Log("[Mate Companion] loaded, memories=" + data.memories.Count + ", diary=" + data.diary.Count);
     }
 
@@ -99,6 +108,8 @@ public class MateCompanionExtras : MonoBehaviour
     void OnApplicationQuit()
     {
         StopSpeaking();
+        try { if (ttsProcess != null && !ttsProcess.HasExited) ttsProcess.Kill(); }
+        catch { /* process may already be gone */ }
     }
 
     void OnDestroy()
@@ -187,45 +198,145 @@ public class MateCompanionExtras : MonoBehaviour
         return text.Substring(0, max) + "...";
     }
 
-    // ---------- text to speech ----------
+    // ---------- text to speech (pocket-tts) ----------
 
     void Speak(string text)
     {
         if (!speakReplies || string.IsNullOrWhiteSpace(text)) return;
+        StopSpeaking();
+        speechRoutine = StartCoroutine(SpeakRoutine(CleanForSpeech(text)));
+    }
 
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+    IEnumerator SpeakRoutine(string text)
+    {
+        EnsureTtsServer();
+
+        string url = (ttsServerUrl ?? "http://127.0.0.1:8791").TrimEnd('/') + "/tts";
+        string body = "text=" + Uri.EscapeDataString(text) + "&voice=" + Uri.EscapeDataString(ttsVoice ?? "");
+
+        using (var request = new UnityWebRequest(url, "POST"))
+        {
+            request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+            request.timeout = 90;
+
+            yield return request.SendWebRequest();
+
+            if (request.result != UnityWebRequest.Result.Success)
+            {
+                Debug.LogWarning("[Mate Companion] pocket-tts istegi basarisiz: " + request.error);
+                speechRoutine = null;
+                yield break;
+            }
+
+            string path = Path.Combine(Application.temporaryCachePath, "mate_tts.wav");
+            try { File.WriteAllBytes(path, request.downloadHandler.data); }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[Mate Companion] Ses dosyasi yazilamadi: " + e.Message);
+                speechRoutine = null;
+                yield break;
+            }
+
+            using (var clipRequest = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, AudioType.WAV))
+            {
+                yield return clipRequest.SendWebRequest();
+                if (clipRequest.result != UnityWebRequest.Result.Success)
+                {
+                    Debug.LogWarning("[Mate Companion] Ses yuklenemedi: " + clipRequest.error);
+                    speechRoutine = null;
+                    yield break;
+                }
+
+                var handler = clipRequest.downloadHandler as DownloadHandlerAudioClip;
+                AudioClip clip = handler != null ? handler.audioClip : null;
+                if (clip == null)
+                {
+                    Debug.LogWarning("[Mate Companion] pocket-tts sesi bos dondu.");
+                    speechRoutine = null;
+                    yield break;
+                }
+
+                audioSource.volume = Mathf.Clamp01(volume);
+                audioSource.PlayOneShot(clip);
+            }
+        }
+        speechRoutine = null;
+    }
+
+    void EnsureTtsServer()
+    {
+        if (Time.unscaledTime < ttsRetryAt) return;
+        ttsRetryAt = Time.unscaledTime + 5f;
+        if (ttsProcess != null)
+        {
+            try { if (!ttsProcess.HasExited) return; } catch { /* process may be gone */ }
+        }
+
+        string exe = ResolveTtsExecutable();
+        if (exe == null)
+        {
+            Debug.LogWarning("[Mate Companion] pocket-tts.exe bulunamadi. ttsExecutable alanina tam yolu ver.");
+            return;
+        }
+
+        int port = 8791;
+        try { port = new Uri(ttsServerUrl).Port; } catch { /* keep default */ }
+
         try
         {
-            if (sapiType == null)
+            var psi = new System.Diagnostics.ProcessStartInfo
             {
-                sapiType = Type.GetTypeFromProgID("SAPI.SpVoice");
-                if (sapiType == null) return;
-                sapiVoice = Activator.CreateInstance(sapiType);
-            }
-            if (sapiVoice == null) return;
-
-            sapiType.InvokeMember("Volume", BindingFlags.SetProperty, null, sapiVoice, new object[] { Mathf.RoundToInt(Mathf.Clamp01(volume) * 100) });
-            sapiType.InvokeMember("Rate", BindingFlags.SetProperty, null, sapiVoice, new object[] { rate });
-            // 3 = SVSFlagsAsync | SVSFPurgeBeforeSpeak
-            sapiType.InvokeMember("Speak", BindingFlags.InvokeMethod, null, sapiVoice, new object[] { CleanForSpeech(text), 3 });
+                FileName = exe,
+                Arguments = "serve --host 127.0.0.1 --port " + port,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.GetDirectoryName(exe)
+            };
+            ttsProcess = System.Diagnostics.Process.Start(psi);
+            Debug.Log("[Mate Companion] pocket-tts sunucusu baslatildi (port " + port + ").");
         }
         catch (Exception e)
         {
-            Debug.LogWarning("[Mate Companion] Speech failed: " + e.Message);
+            Debug.LogWarning("[Mate Companion] pocket-tts baslatilamadi: " + e.Message);
         }
-#endif
+    }
+
+    string ResolveTtsExecutable()
+    {
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(ttsExecutable)) candidates.Add(ttsExecutable);
+        string fromEnv = Environment.GetEnvironmentVariable("POCKET_TTS_EXE");
+        if (!string.IsNullOrEmpty(fromEnv)) candidates.Add(fromEnv);
+
+        string data = Application.dataPath;
+        candidates.Add(Path.Combine(data, "..", "pocket-tts.exe"));
+        candidates.Add(Path.Combine(data, "..", "PocketTTS", "pocket-tts.exe"));
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        candidates.Add(Path.Combine(localAppData, "PocketTTS", "pocket-tts.exe"));
+        candidates.Add(Path.Combine(localAppData, "Programs", "pocket-tts", "pocket-tts.exe"));
+
+        foreach (var c in candidates)
+        {
+            try { if (!string.IsNullOrEmpty(c) && File.Exists(c)) return Path.GetFullPath(c); }
+            catch { /* ignore bad path */ }
+        }
+        return null;
     }
 
     void StopSpeaking()
     {
-#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
-        try
+        if (speechRoutine != null)
         {
-            if (sapiVoice != null && sapiType != null)
-                sapiType.InvokeMember("Speak", BindingFlags.InvokeMethod, null, sapiVoice, new object[] { "", 2 });
+            StopCoroutine(speechRoutine);
+            speechRoutine = null;
         }
-        catch { /* speech may already be gone */ }
-#endif
+        if (audioSource != null)
+        {
+            audioSource.Stop();
+            audioSource.clip = null;
+        }
     }
 
     static string CleanForSpeech(string text)
@@ -239,6 +350,7 @@ public class MateCompanionExtras : MonoBehaviour
         }
         return sb.ToString().Replace("->", ",").Trim();
     }
+
 
     // ---------- storage ----------
 
@@ -369,12 +481,18 @@ public class MateCompanionExtras : MonoBehaviour
         GUILayout.EndScrollView();
         GUILayout.Space(6);
 
-        speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir");
+        speakReplies = GUILayout.Toggle(speakReplies, " Yanitlari seslendir (pocket-tts)");
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Ses:", GUILayout.Width(36));
+        ttsVoice = GUILayout.TextField(ttsVoice ?? "", GUILayout.Width(120));
+        GUILayout.Label("Sunucu:", GUILayout.Width(52));
+        ttsServerUrl = GUILayout.TextField(ttsServerUrl ?? "", GUILayout.ExpandWidth(true));
+        GUILayout.EndHorizontal();
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Sesi durdur")) StopSpeaking();
         if (GUILayout.Button("Paneli kapat")) showPanel = false;
         GUILayout.EndHorizontal();
-        GUILayout.Label("F8: paneli ac/kapat. Veriler yalnizca bu bilgisayarda saklanir.");
+        GUILayout.Label("F8: paneli ac/kapat. Ses icin pocket-tts sunucusu gerekir. Veriler yalnizca bu bilgisayarda saklanir.");
         GUI.DragWindow(new Rect(0, 0, 10000, 24));
     }
 
